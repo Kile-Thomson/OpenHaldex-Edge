@@ -10,8 +10,10 @@
 //                                      Basic auth admin / AP password
 //   - unprovisioned device ........... AP client is sent to /setup, STA refused
 // It claims the request before any route sees it, so the check covers the UI
-// pages, /api/*, /ota/* and the recovery page alike. An upload that gets
-// refused here has its body drained by the base class no-op handlers.
+// pages, /api/*, /ota/* and the recovery page alike. ESPAsyncWebServer runs a
+// route's body handler only for the handler that claimed the request, so a
+// refused POST never reaches onBody: its body is drained by this handler's
+// base-class no-op body and upload handlers.
 // ---------------------------------------------------------------------------
 
 static const char SETUP_PAGE[] PROGMEM = R"HTML(<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>OpenHaldex Edge - Setup</title><style>
@@ -42,24 +44,24 @@ else{err.textContent=j.error||'Setup failed.';err.style.display='block';document
 
 bool isDeviceProvisioned()
 {
-  return wifi_password_provisioned(wifiPassword);
+  return wifiPasswordProvisioned(wifiPassword);
 }
 
 static bool requestViaSta(AsyncWebServerRequest *request)
 {
   AsyncClient *c = request->client();
   uint32_t local = c ? (uint32_t)c->localIP() : 0;
-  return access_via_sta(local, (uint32_t)WiFi.softAPIP());
+  return accessViaSta(local, (uint32_t)WiFi.softAPIP());
 }
 
-static access_decision_t decideRequest(AsyncWebServerRequest *request)
+static accessDecision_t decideRequest(AsyncWebServerRequest *request)
 {
   const bool viaSta = requestViaSta(request);
   const bool provisioned = isDeviceProvisioned();
   const char *url = request->url().c_str();
   const bool creds = viaSta && provisioned && request->authenticate("admin", wifiPassword);
-  const bool openPath = access_is_setup_path(url) || is_captive_probe(url);
-  return access_decide(viaSta, provisioned, creds, openPath);
+  const bool openPath = accessIsSetupPath(url) || isCaptiveProbe(url);
+  return accessDecide(viaSta, provisioned, creds, openPath);
 }
 
 class AccessGate : public AsyncWebHandler
@@ -110,6 +112,6 @@ void setupWebAccess()
 
 bool analyzerInjectionPermitted(bool network, uint32_t clientLocalIp)
 {
-  const bool viaSta = network && access_via_sta(clientLocalIp, (uint32_t)WiFi.softAPIP());
-  return access_analyzer_injection(isDeviceProvisioned(), viaSta);
+  const bool viaSta = network && accessViaSta(clientLocalIp, (uint32_t)WiFi.softAPIP());
+  return accessAnalyzerInjection(isDeviceProvisioned(), viaSta);
 }

@@ -4,11 +4,15 @@ Back up and restore an OpenHaldex-C6 over its HTTP API - the command-line twin o
 the "Backup & Restore" card in the web UI (Settings tab). Files are interchangeable:
 a backup exported here imports in the web UI and vice versa.
 
-What is saved: the Expert tune (lock table + steering scale), general settings,
-per-frame edit switches, and the WiFi names. WiFi *passwords* are never saved -
-the device only lets them be written, never read - so import asks for them once
-(not echoed). Nothing secret is written to the backup file unless you answer 'y'
-to the "remember it" question, in which case that file is chmod 600.
+What is saved: the Expert tune (lock table, PT cells, steering scale and throttle
+override), general settings (lock ramps in ms included), per-frame edit switches,
+and the WiFi names. WiFi *passwords* are never saved - the device only lets them be
+written, never read - so import asks for them once (not echoed). Nothing secret is
+written to the backup file unless you answer 'y' to the "remember it" question, in
+which case that file is chmod 600.
+
+Not handled here: the on-device map slots (Map library). Back those up and restore
+them with the web UI's Backup & Restore card.
 
 Usage (the computer must reach the controller: join its WiFi AP, or be on the same
 network when bridge mode is on - then use --host openhaldex.local or its IP):
@@ -18,13 +22,20 @@ network when bridge mode is on - then use --host openhaldex.local or its IP):
   python3 tools/openhaldex_config.py import  my-backup.json --tune-only
   python3 tools/openhaldex_config.py --host openhaldex.local export my-backup.json
 
+Over the home network (bridge mode) every request needs HTTP Basic auth: user
+"admin" and the controller's AP password. Give it with --password (and --user if
+needed), or leave it out and the tool asks for it (not echoed) when the controller
+answers 401. The auth password is never written to the backup file. Over the
+controller's own AP no auth is needed.
+
 Do an export BEFORE re-flashing: a full USB flash / filesystem erase wipes the saved
 settings, and this is how you get them back.
 
-Endpoints used (src/OpenHaldexC6_API.cpp): GET/POST /api/settings, POST /api/tune,
+Endpoints used (src/OpenHaldexC6_API.cpp): GET/POST /api/settings, POST /api/tune, GET/POST /api/backup (V11.00.14),
 GET/POST /api/wifi/ssid, /api/wifi and /api/wifi/sta, plus GET /ota/health.
 """
 import argparse
+import base64
 import getpass
 import http.client
 import json
@@ -37,17 +48,39 @@ import urllib.request
 DEFAULT_HOST = "192.168.1.1"  # the controller's own access point
 
 # Keep in sync with BACKUP_GENERAL_KEYS in data/app.js (the web UI's restore list).
+# Lock ramps: the ms keys (lockReleaseRampMs, lockEngageRampMs) are what the
+# controller stores; upstream's lockReleaseRatePerSec is only sent for an older
+# file that has no lockReleaseRampMs (see general_settings()).
 BACKUP_GENERAL_KEYS = [
     "haldexGeneration", "isStandalone", "useCANifAvailable", "broadcastOpenHaldexOverCAN", "disableController",
     "disengageUnderSpeed", "disengageAboveSpeed", "disableThrottle",
     "tcForceMode", "tcForceModeValue", "hazardForceMode", "hazardForceModeValue",
-    "extButtonForceMode", "extBtnForceModeValue", "disableOnboardButton", "disableExternalButton",
-    "followBrake", "invertBrake", "followHandbrake", "invertHandbrake",
-    "fixHunting", "dangerZoneEnabled", "esp14MinFloorPct", "bpkCeilingNm",
-    "steeringScaleEnabled", "lockReleaseEnabled", "lockReleaseRatePerSec", "liveDiagEnabled", "ledBrightness",
+    "extButtonForceMode", "extBtnForceModeValue", "forceModesPriority", "driveModeForce", "driveModeForceValues",
+    "disableOnboardButton", "disableExternalButton",
+    "followBrake", "invertBrake", "followHandbrake", "invertHandbrake", "followABS",
+    "fixHunting", "dangerZoneEnabled", "bpkCeilingNm",
+    "slipWheelbaseMm", "slipTrackFrontMm", "slipTrackRearMm", "slipSteeringRatio", "slipMinSpeedRaw",
+    "lockReleaseEnabled", "lockReleaseRampMs", "lockReleaseRatePerSec", "lockEngageRampMs",
+    "steeringScaleEnabled", "steeringGainEnabled", "steeringGainStartDeg", "steeringGainFullDeg", "steeringGainFloor",
+    "liveDiagEnabled", "ledBrightness",
     "canSleepEnabled", "canSleepAggressive", "benchMode", "lpWakeThresholdFps",
-    "longLearnNotes", "bleEnabled",
+    "longLearnNotes", "bleEnabled", "espNowEnabled", "espNowControl", "canRelay",
 ]
+# The taper sliders rebuild the steering curve on the controller, so they are left
+# out when the file carries the curve itself (restored exactly with /api/tune).
+BACKUP_TAPER_KEYS = ["steeringGainStartDeg", "steeringGainFullDeg", "steeringGainFloor"]
+
+# HTTP Basic auth for the home-network (bridge mode) side. Filled from --user /
+# --password, or asked for on the first 401. Kept in memory only, never written
+# to the backup file.
+AUTH = {"user": "admin", "password": None}
+
+
+def auth_header():
+    if AUTH["password"] is None:
+        return None
+    token = base64.b64encode(f"{AUTH['user']}:{AUTH['password']}".encode()).decode()
+    return f"Basic {token}"
 
 # Connection-level failures worth retrying: the controller drops its WiFi for a couple
 # of seconds every time an SSID/password is changed, and now and then a request is reset.
@@ -63,11 +96,23 @@ def api(host, path, method="GET", payload=None, timeout=5, retry_seconds=15):
         req = urllib.request.Request(url, data=data, method=method)
         if data is not None:
             req.add_header("Content-Type", "application/json")
+        auth = auth_header()
+        if auth:
+            req.add_header("Authorization", auth)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 body = resp.read()
                 return json.loads(body) if body else {}
         except urllib.error.HTTPError as e:
+            if e.code == 401:
+                # Home-network (bridge mode) access needs Basic auth: admin + the AP password.
+                if AUTH["password"] is None and sys.stdin.isatty():
+                    AUTH["password"] = getpass.getpass(
+                        f"{host} asks for a login. AP password for user '{AUTH['user']}' (not echoed): ")
+                    continue
+                sys.exit(f"{method} {url} -> HTTP 401: home network access needs the AP password "
+                         f"(user '{AUTH['user']}'). Give it with --password, or connect to the controller's "
+                         "own WiFi AP, where no login is needed.")
             # Something answered, but with an error. A 406 HTML page means this address
             # is a different device (e.g. your router), not the controller.
             sys.exit(f"{method} {url} -> HTTP {e.code}. "
@@ -84,12 +129,33 @@ def wait_until_up(host, seconds=30):
     time.sleep(2)
     deadline = time.time() + seconds
     while time.time() < deadline:
+        req = urllib.request.Request(f"http://{host}/ota/health")
+        auth = auth_header()
+        if auth:
+            req.add_header("Authorization", auth)
         try:
-            with urllib.request.urlopen(f"http://{host}/ota/health", timeout=3):
+            with urllib.request.urlopen(req, timeout=3):
                 return True
+        except urllib.error.HTTPError:
+            return True  # it answered: the radio is back
         except TRANSIENT:
             time.sleep(1)
     return False
+
+
+def general_settings(s, has_curve):
+    """The /api/settings body for a restore. Ramps go through the ms keys; upstream's
+    %/s key is only sent for an older file that has no lockReleaseRampMs."""
+    general = {}
+    for k in BACKUP_GENERAL_KEYS:
+        if k not in s or k == "haldexGeneration":
+            continue
+        if has_curve and k in BACKUP_TAPER_KEYS:
+            continue  # the curve restored with the tune is the exact one
+        if k == "lockReleaseRatePerSec" and "lockReleaseRampMs" in s:
+            continue  # the ms value is the stored one; the rate is only a rounded copy
+        general[k] = s[k]
+    return general
 
 
 def write_private(path, obj):
@@ -104,13 +170,19 @@ def cmd_export(args):
     ap_pw = api(args.host, "/api/wifi")
     sta = api(args.host, "/api/wifi/sta")
 
+    settings = {k: v for k, v in settings.items() if k not in ("blePasskey", "bleCodeRequired")}  # a password, live state
     backup = {
+        "_product": "OpenHaldex-C6",
         "_exportedAt": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "_fwVersion": settings.get("FW_VERSION"),
         "settings": settings,
         "wifi": {"ssid": ap_ssid.get("ssid"), "passwordSet": bool(ap_pw.get("passwordSet"))},
         "wifiSta": {"ssid": sta.get("ssid") or None, "passwordSet": bool(sta.get("passwordSet"))},
     }
+    # V11.00.14: every generation's frame edits (both modes), held-back IDs, learn table.
+    # Older firmware has no /api/backup: the file then carries settings.frameBlocks only.
+    if settings.get("backupLayout"):
+        backup["extra"] = api(args.host, "/api/backup")
     with open(args.file, "w") as f:
         json.dump(backup, f, indent=2)
 
@@ -150,20 +222,41 @@ def cmd_import(args):
 
     # 2. Expert tune (+ steering scale when the backup has it).
     tune = {k: s[k] for k in ("throttleArray", "speedArray", "lockArray")}
-    if isinstance(s.get("steeringArray"), list) and isinstance(s.get("steeringLockScaleArray"), list):
+    # Expert PT cells (V11.00.12): 7x7 of 0/1. A backup from before PT has none, so
+    # it clears them - the restored tune is exactly the one that was backed up.
+    pt = s.get("lockPT")
+    rows, cols = len(s["throttleArray"]), len(s["speedArray"])
+    tune["lockPT"] = [[1 if isinstance(pt, list) and r < len(pt) and isinstance(pt[r], list)
+                       and c < len(pt[r]) and pt[r][c] else 0 for c in range(cols)] for r in range(rows)]
+    has_curve = isinstance(s.get("steeringArray"), list) and isinstance(s.get("steeringLockScaleArray"), list)
+    if has_curve:
         tune["steeringArray"] = s["steeringArray"]
         tune["steeringLockScaleArray"] = s["steeringLockScaleArray"]
+    # Steering throttle override (Edge): goes with the tune, as in the web UI.
+    if isinstance(s.get("steeringThrottleOverrideEnabled"), bool):
+        tune["steeringThrottleOverrideEnabled"] = s["steeringThrottleOverrideEnabled"]
+    if isinstance(s.get("steeringThrottleOverrideStart"), int) and isinstance(s.get("steeringThrottleOverrideFull"), int):
+        tune["steeringThrottleOverrideStart"] = s["steeringThrottleOverrideStart"]
+        tune["steeringThrottleOverrideFull"] = s["steeringThrottleOverrideFull"]
     print(f"  Expert tune restored: {api(host, '/api/tune', 'POST', tune)}")
     if args.tune_only:
         return
 
-    # 3. General settings.
-    general = {k: s[k] for k in BACKUP_GENERAL_KEYS if k in s}
+    # 3. General settings (lock ramps through the ms keys; see general_settings()).
+    general = general_settings(s, has_curve)
     print(f"  General settings restored: {api(host, '/api/settings', 'POST', general)}")
 
-    # 4. Per-frame edit switches, one bit at a time (that is how the API takes them).
-    frames = [fb for fb in s.get("frameBlocks", [])
-              if isinstance(fb.get("bit"), int) and isinstance(fb.get("enabled"), bool)]
+    # 4. Frame edits. A V11.00.14 file on V11.00.14+ firmware: every generation in both
+    #    modes + held-back IDs + learn table in one go. Otherwise (older file or firmware):
+    #    the current generation's switches, one bit at a time, as before.
+    extra_ok = bool(backup.get("extra")) and bool(api(host, "/api/settings").get("backupLayout"))
+    if extra_ok:
+        print(f"  Frame edits / held-back IDs / learn table restored: {api(host, '/api/backup', 'POST', backup['extra'])}")
+    elif backup.get("extra"):
+        print("  Note: this firmware can't take the other generations' frame edits, held-back IDs or")
+        print("        learn table - update it and import again for those.")
+    frames = [] if extra_ok else [fb for fb in s.get("frameBlocks", [])
+                                  if isinstance(fb.get("bit"), int) and isinstance(fb.get("enabled"), bool)]
     for fb in frames:
         api(host, "/api/settings", "POST", {"frameEditBit": fb["bit"], "frameEditOn": fb["enabled"]})
     if frames:
@@ -199,9 +292,17 @@ def cmd_import(args):
 
 
 def main():
-    p = argparse.ArgumentParser(description="Back up / restore an OpenHaldex-C6 (see the top of this file for details).")
+    p = argparse.ArgumentParser(
+        description="Back up / restore an OpenHaldex-C6 (see the top of this file for details). "
+                    "Map slots (the on-device Map library) are not handled by this tool: "
+                    "use the web UI's Backup & Restore for those.")
     p.add_argument("--host", default=DEFAULT_HOST,
                    help=f"controller address (default {DEFAULT_HOST}; or openhaldex.local / its home-network IP)")
+    p.add_argument("--user", default="admin",
+                   help="login user for home-network (bridge mode) access (default admin)")
+    p.add_argument("--password", default=None,
+                   help="AP password, the login for home-network access; asked for on a 401 if left out. "
+                        "Never written to the backup file")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     pe = sub.add_parser("export", help="save the controller's config to a JSON file")
@@ -214,6 +315,8 @@ def main():
     pi.set_defaults(func=cmd_import)
 
     args = p.parse_args()
+    AUTH["user"] = args.user
+    AUTH["password"] = args.password
     args.func(args)
 
 

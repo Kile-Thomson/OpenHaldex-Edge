@@ -20,7 +20,7 @@ void setUp(void) {}
 void tearDown(void) {}
 
 // ---------------------------------------------------------------------------
-// ota_image_is_littlefs - superblock magic "littlefs" at byte offset 8
+// otaImageIsLittlefs - superblock magic "littlefs" at byte offset 8
 // ---------------------------------------------------------------------------
 
 // First 16 bytes of a real mklittlefs image built by this project.
@@ -30,55 +30,55 @@ static const uint8_t LFS_HEAD[16] = {
 };
 
 void test_littlefs_magic_accepted(void) {
-  TEST_ASSERT_TRUE(ota_image_is_littlefs(LFS_HEAD, sizeof(LFS_HEAD)));
+  TEST_ASSERT_TRUE(otaImageIsLittlefs(LFS_HEAD, sizeof(LFS_HEAD)));
 }
 
 void test_littlefs_short_buffer_rejected(void) {
-  TEST_ASSERT_FALSE(ota_image_is_littlefs(LFS_HEAD, 15)); // magic incomplete
-  TEST_ASSERT_FALSE(ota_image_is_littlefs(LFS_HEAD, 0));
-  TEST_ASSERT_FALSE(ota_image_is_littlefs(nullptr, sizeof(LFS_HEAD)));
+  TEST_ASSERT_FALSE(otaImageIsLittlefs(LFS_HEAD, 15)); // magic incomplete
+  TEST_ASSERT_FALSE(otaImageIsLittlefs(LFS_HEAD, 0));
+  TEST_ASSERT_FALSE(otaImageIsLittlefs(nullptr, sizeof(LFS_HEAD)));
 }
 
 void test_littlefs_wrong_magic_rejected(void) {
   uint8_t head[16];
   memcpy(head, LFS_HEAD, sizeof(head));
   head[8] = 'L'; // case matters
-  TEST_ASSERT_FALSE(ota_image_is_littlefs(head, sizeof(head)));
+  TEST_ASSERT_FALSE(otaImageIsLittlefs(head, sizeof(head)));
 }
 
 void test_firmware_image_is_not_littlefs(void) {
   uint8_t head[16] = {0xE9};
-  TEST_ASSERT_FALSE(ota_image_is_littlefs(head, sizeof(head)));
+  TEST_ASSERT_FALSE(otaImageIsLittlefs(head, sizeof(head)));
 }
 
 // ---------------------------------------------------------------------------
-// ota_classify_upload
+// otaClassifyUpload
 // ---------------------------------------------------------------------------
 
 void test_classify_littlefs_image(void) {
   // Size does not matter for a littlefs image - the magic decides.
   TEST_ASSERT_EQUAL(OTA_KIND_FS,
-    ota_classify_upload(LFS_HEAD, sizeof(LFS_HEAD), FS_SIZE + 500, APP_SLOT_SIZE, FS_ADDR));
+    otaClassifyUpload(LFS_HEAD, sizeof(LFS_HEAD), FS_SIZE + 500, APP_SLOT_SIZE, FS_ADDR));
 }
 
 void test_classify_bare_firmware(void) {
   uint8_t head[16] = {0xE9};
   // Typical firmware upload: ~1.2 MB + multipart framing, under the slot size.
   TEST_ASSERT_EQUAL(OTA_KIND_APP,
-    ota_classify_upload(head, sizeof(head), 1224507 + 400, APP_SLOT_SIZE, FS_ADDR));
+    otaClassifyUpload(head, sizeof(head), 1224507 + 400, APP_SLOT_SIZE, FS_ADDR));
   // Exactly slot-sized still counts as firmware.
   TEST_ASSERT_EQUAL(OTA_KIND_APP,
-    ota_classify_upload(head, sizeof(head), APP_SLOT_SIZE, APP_SLOT_SIZE, FS_ADDR));
+    otaClassifyUpload(head, sizeof(head), APP_SLOT_SIZE, APP_SLOT_SIZE, FS_ADDR));
 }
 
 void test_classify_merged_image(void) {
   uint8_t head[16] = {0xE9}; // merged image starts with the bootloader (0xE9)
   // A real merged image ends at the end of the fs segment: 4 MB flat.
   TEST_ASSERT_EQUAL(OTA_KIND_MERGED,
-    ota_classify_upload(head, sizeof(head), FS_ADDR + FS_SIZE + 400, APP_SLOT_SIZE, FS_ADDR));
+    otaClassifyUpload(head, sizeof(head), FS_ADDR + FS_SIZE + 400, APP_SLOT_SIZE, FS_ADDR));
   // Lower bound: anything at least reaching the fs segment offset.
   TEST_ASSERT_EQUAL(OTA_KIND_MERGED,
-    ota_classify_upload(head, sizeof(head), FS_ADDR, APP_SLOT_SIZE, FS_ADDR));
+    otaClassifyUpload(head, sizeof(head), FS_ADDR, APP_SLOT_SIZE, FS_ADDR));
 }
 
 void test_classify_esp_image_in_dead_zone_rejected(void) {
@@ -86,17 +86,17 @@ void test_classify_esp_image_in_dead_zone_rejected(void) {
   // a truncated merged file or a wrong-chip build. Must not flash.
   uint8_t head[16] = {0xE9};
   TEST_ASSERT_EQUAL(OTA_KIND_INVALID,
-    ota_classify_upload(head, sizeof(head), APP_SLOT_SIZE + 0x1000, APP_SLOT_SIZE, FS_ADDR));
+    otaClassifyUpload(head, sizeof(head), APP_SLOT_SIZE + 0x1000, APP_SLOT_SIZE, FS_ADDR));
   TEST_ASSERT_EQUAL(OTA_KIND_INVALID,
-    ota_classify_upload(head, sizeof(head), FS_ADDR - 1, APP_SLOT_SIZE, FS_ADDR));
+    otaClassifyUpload(head, sizeof(head), FS_ADDR - 1, APP_SLOT_SIZE, FS_ADDR));
 }
 
 void test_classify_garbage_rejected(void) {
   uint8_t head[16] = {0x50, 0x4B, 0x03, 0x04}; // a zip, say
   TEST_ASSERT_EQUAL(OTA_KIND_INVALID,
-    ota_classify_upload(head, sizeof(head), 500000, APP_SLOT_SIZE, FS_ADDR));
+    otaClassifyUpload(head, sizeof(head), 500000, APP_SLOT_SIZE, FS_ADDR));
   TEST_ASSERT_EQUAL(OTA_KIND_INVALID,
-    ota_classify_upload(nullptr, 0, 500000, APP_SLOT_SIZE, FS_ADDR));
+    otaClassifyUpload(nullptr, 0, 500000, APP_SLOT_SIZE, FS_ADDR));
 }
 
 void test_classify_no_fs_partition_never_merged(void) {
@@ -104,11 +104,11 @@ void test_classify_no_fs_partition_never_merged(void) {
   // image can then never classify as merged.
   uint8_t head[16] = {0xE9};
   TEST_ASSERT_EQUAL(OTA_KIND_INVALID,
-    ota_classify_upload(head, sizeof(head), 0x400000, APP_SLOT_SIZE, SIZE_MAX));
+    otaClassifyUpload(head, sizeof(head), 0x400000, APP_SLOT_SIZE, SIZE_MAX));
 }
 
 // ---------------------------------------------------------------------------
-// ota_region_overlap - chunk vs flash-region intersection
+// otaRegionOverlap - chunk vs flash-region intersection
 // ---------------------------------------------------------------------------
 
 static const size_t APP_START = OTA0_ADDR;                 // 0x10000
@@ -119,18 +119,18 @@ static const size_t FS_END    = FS_ADDR + FS_SIZE;         // 0x400000
 void test_overlap_chunk_entirely_before_region(void) {
   size_t s = 99, d = 99;
   // Bootloader/partition-table bytes: chunk [0, 0x1000) vs app region.
-  TEST_ASSERT_EQUAL_size_t(0, ota_region_overlap(0, 0x1000, APP_START, APP_END, &s, &d));
+  TEST_ASSERT_EQUAL_size_t(0, otaRegionOverlap(0, 0x1000, APP_START, APP_END, &s, &d));
 }
 
 void test_overlap_chunk_entirely_after_region(void) {
   size_t s = 99, d = 99;
   // fs-segment bytes vs the app region: must not reach esp_ota_write.
-  TEST_ASSERT_EQUAL_size_t(0, ota_region_overlap(FS_START, 0x1000, APP_START, APP_END, &s, &d));
+  TEST_ASSERT_EQUAL_size_t(0, otaRegionOverlap(FS_START, 0x1000, APP_START, APP_END, &s, &d));
 }
 
 void test_overlap_chunk_fully_inside_region(void) {
   size_t s = 99, d = 99;
-  size_t n = ota_region_overlap(APP_START + 0x5000, 0x1000, APP_START, APP_END, &s, &d);
+  size_t n = otaRegionOverlap(APP_START + 0x5000, 0x1000, APP_START, APP_END, &s, &d);
   TEST_ASSERT_EQUAL_size_t(0x1000, n);
   TEST_ASSERT_EQUAL_size_t(0, s);        // whole chunk is region bytes
   TEST_ASSERT_EQUAL_size_t(0x5000, d);   // lands 0x5000 into the region
@@ -139,7 +139,7 @@ void test_overlap_chunk_fully_inside_region(void) {
 void test_overlap_chunk_straddles_region_start(void) {
   size_t s = 99, d = 99;
   // Chunk covers the last 0x400 pre-app bytes plus the first 0xC00 app bytes.
-  size_t n = ota_region_overlap(APP_START - 0x400, 0x1000, APP_START, APP_END, &s, &d);
+  size_t n = otaRegionOverlap(APP_START - 0x400, 0x1000, APP_START, APP_END, &s, &d);
   TEST_ASSERT_EQUAL_size_t(0xC00, n);
   TEST_ASSERT_EQUAL_size_t(0x400, s); // skip the pre-region bytes in the chunk
   TEST_ASSERT_EQUAL_size_t(0, d);     // write from the region's byte 0
@@ -148,7 +148,7 @@ void test_overlap_chunk_straddles_region_start(void) {
 void test_overlap_chunk_straddles_region_end(void) {
   size_t s = 99, d = 99;
   // Chunk crosses from the app slot into the skipped ota_1 region.
-  size_t n = ota_region_overlap(APP_END - 0x400, 0x1000, APP_START, APP_END, &s, &d);
+  size_t n = otaRegionOverlap(APP_END - 0x400, 0x1000, APP_START, APP_END, &s, &d);
   TEST_ASSERT_EQUAL_size_t(0x400, n);
   TEST_ASSERT_EQUAL_size_t(0, s);
   TEST_ASSERT_EQUAL_size_t(APP_SLOT_SIZE - 0x400, d);
@@ -156,7 +156,7 @@ void test_overlap_chunk_straddles_region_end(void) {
 
 void test_overlap_chunk_spans_entire_region(void) {
   size_t s = 99, d = 99;
-  size_t n = ota_region_overlap(FS_START - 0x100, FS_SIZE + 0x200, FS_START, FS_END, &s, &d);
+  size_t n = otaRegionOverlap(FS_START - 0x100, FS_SIZE + 0x200, FS_START, FS_END, &s, &d);
   TEST_ASSERT_EQUAL_size_t(FS_SIZE, n);
   TEST_ASSERT_EQUAL_size_t(0x100, s);
   TEST_ASSERT_EQUAL_size_t(0, d);
@@ -164,15 +164,15 @@ void test_overlap_chunk_spans_entire_region(void) {
 
 void test_overlap_zero_length_chunk(void) {
   size_t s = 99, d = 99;
-  TEST_ASSERT_EQUAL_size_t(0, ota_region_overlap(APP_START, 0, APP_START, APP_END, &s, &d));
+  TEST_ASSERT_EQUAL_size_t(0, otaRegionOverlap(APP_START, 0, APP_START, APP_END, &s, &d));
 }
 
 void test_overlap_chunk_touching_region_boundaries(void) {
   size_t s = 99, d = 99;
   // Ends exactly where the region starts: no overlap (half-open intervals).
-  TEST_ASSERT_EQUAL_size_t(0, ota_region_overlap(APP_START - 0x100, 0x100, APP_START, APP_END, &s, &d));
+  TEST_ASSERT_EQUAL_size_t(0, otaRegionOverlap(APP_START - 0x100, 0x100, APP_START, APP_END, &s, &d));
   // Starts exactly where the region ends: no overlap.
-  TEST_ASSERT_EQUAL_size_t(0, ota_region_overlap(APP_END, 0x100, APP_START, APP_END, &s, &d));
+  TEST_ASSERT_EQUAL_size_t(0, otaRegionOverlap(APP_END, 0x100, APP_START, APP_END, &s, &d));
 }
 
 void test_overlap_walks_a_merged_upload(void) {
@@ -185,13 +185,13 @@ void test_overlap_walks_a_merged_upload(void) {
   for (size_t off = 0; off < FILE_SIZE; off += CHUNK) {
     size_t len = (FILE_SIZE - off < CHUNK) ? (FILE_SIZE - off) : CHUNK;
     size_t s, d, n;
-    n = ota_region_overlap(off, len, APP_START, APP_END, &s, &d);
+    n = otaRegionOverlap(off, len, APP_START, APP_END, &s, &d);
     if (n) {
       TEST_ASSERT_EQUAL_size_t(expectedNextAppDst, d); // sequential for esp_ota_write
       expectedNextAppDst = d + n;
       appBytes += n;
     }
-    n = ota_region_overlap(off, len, FS_START, FS_END, &s, &d);
+    n = otaRegionOverlap(off, len, FS_START, FS_END, &s, &d);
     if (n) {
       TEST_ASSERT_EQUAL_size_t(expectedNextFsDst, d);
       expectedNextFsDst = d + n;

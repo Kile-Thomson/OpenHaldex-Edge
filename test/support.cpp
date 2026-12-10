@@ -10,7 +10,7 @@
 // Keep this list tight: add a definition only when the linker reports an
 // undefined reference for a genuinely-excluded firmware symbol.
 
-#include <OpenHaldexC6_defs.h>
+#include <OpenHaldexC6_Calculations.h> // pulls defs.h; HELD_BACK_MAX
 
 // Defined on-target in OpenHaldexC6_tasks.cpp; invoked by startHaldexLearn()
 // in _Calculations.cpp via xTaskCreate. No-op off-target.
@@ -19,3 +19,7 @@ void haldexLearnTask(void * /*arg*/) {}
 // Long Learn task body (OpenHaldexC6_tasks.cpp): startLongLearn() spawns it via
 // xTaskCreate. No-op off-target.
 void longLearnTask(void * /*arg*/) {}
+
+// Long Learn held-back car IDs: defined on-target in OpenHaldexC6_CHS.cpp,
+// read by globals.cpp.
+uint32_t heldBackIds[HELD_BACK_MAX] = {0, 0, 0, 0};

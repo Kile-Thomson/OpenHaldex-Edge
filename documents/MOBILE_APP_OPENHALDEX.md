@@ -65,11 +65,19 @@ Info `haldexGeneration` values:
 | Value | Platform |
 |---|---|
 | `1`, `2`, `4` | VW PQ |
-| `41` | GM/SAAB Gen4 |
-| `42` | Ford |
+| `3` | Volvo P2 Gen3 (facelift), from V10.00.0 |
+| `21` | Volvo P2 Gen2 (pre-facelift, CAN at 250 kbit/s), from V10.00.0 |
+| `31` | Volvo P1 (S40 / V50 AWD), from V11.00.1 |
+| `41` | GM Gen4 (Vauxhall / Opel) |
+| `42` | Ford, serial lab bench setting only (not offered by the web UI or ESP-NOW since V11.00.8) |
+| `43` | Volvo Gen4 (P3), from V10.00.0 |
+| `44` | SAAB 9-3 XWD Gen4, from V10.00.0 |
+| `45` | Ford Kuga Mk1 Gen4, from V11.00.9 |
+| `46` | Land Rover Gen4 (Freelander 2 / Evoque), from V11.00.13, untested |
 | `50` | Gen5 MQB 0CQ |
 | `51` | Gen5 PQ 0AY |
 | `52` | Gen5 MQB 0CQ VAQ |
+| `53` | Volvo Gen5 SPC 31380867, from V11.00.0 |
 
 Device Information Service `0x180A` (read):
 
@@ -231,7 +239,7 @@ u16 settings:
 | `0x0B` | no lock below throttle | u8 %, clamped 0..100 |
 | `0x0C` | steering-angle lock scaling | u8 0/1 |
 | `0x0D` | rate-limited lock release | u8 0/1 |
-| `0x0E` | lock release rate | u16 %/s, clamped 5..500 |
+| `0x0E` | lock release rate | u16 %/s, clamped 5..500 (OpenHaldex Edge: see the note below) |
 | `0x0F` | live Haldex diagnostics | u8 0/1 |
 | `0x10` | LED brightness | u8 |
 
@@ -241,6 +249,10 @@ u16 settings:
 - **Changes from the web UI** are notified within about 50 ms.
 - **Compatibility:** ids are never reused; new settings get new ids and their fields are appended. Ignore trailing
   bytes and unknown flag bits; a different layout version means "update the app".
+- **OpenHaldex Edge:** the release rate maps onto Edge's release ramp in milliseconds (0 to 1000 ms for a full
+  0 to 100 % release). A write of 500 %/s or more gives an instant release, a write under 100 %/s gives the 1000 ms
+  ceiling, and in between the ramp is 100000 / rate ms. The payload reports the ramp in effect as %/s, 500 for an
+  instant release, so the echo can differ from the value written.
 
 ## Diag
 

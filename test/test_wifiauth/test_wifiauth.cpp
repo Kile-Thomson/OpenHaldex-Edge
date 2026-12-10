@@ -1,7 +1,7 @@
 // Tests for the single auth boundary: the WiFi AP password.
 //
 // The device has one credential now - the WiFi AP password. There is no separate
-// HTTP login. wifi_password_provisioned() in src/OpenHaldexC6_Calculations.cpp is
+// HTTP login. wifiPasswordProvisioned() in src/OpenHaldexC6_Calculations.cpp is
 // the one host-testable decision behind both:
 //   * isDeviceProvisioned()      - dashboard serves normally vs. forces the
 //                                  first-run /setup page while the AP is open.
@@ -25,13 +25,13 @@ void tearDown(void) {}
 
 void test_null_is_not_provisioned(void)
 {
-  TEST_ASSERT_FALSE_MESSAGE(wifi_password_provisioned(nullptr),
+  TEST_ASSERT_FALSE_MESSAGE(wifiPasswordProvisioned(nullptr),
                             "NULL password must be unprovisioned (fail-closed)");
 }
 
 void test_empty_is_not_provisioned(void)
 {
-  TEST_ASSERT_FALSE_MESSAGE(wifi_password_provisioned(""),
+  TEST_ASSERT_FALSE_MESSAGE(wifiPasswordProvisioned(""),
                             "empty password (open AP) must be unprovisioned");
 }
 
@@ -41,19 +41,19 @@ void test_seven_chars_is_not_provisioned(void)
 {
   // 7 chars is below WPA2 minimum: the softAP falls back to open, so the device
   // must read as unprovisioned rather than fail open with a half-length secret.
-  TEST_ASSERT_FALSE_MESSAGE(wifi_password_provisioned("1234567"),
+  TEST_ASSERT_FALSE_MESSAGE(wifiPasswordProvisioned("1234567"),
                             "7 chars < WPA2 minimum -> unprovisioned");
 }
 
 void test_eight_chars_is_provisioned(void)
 {
-  TEST_ASSERT_TRUE_MESSAGE(wifi_password_provisioned("12345678"),
+  TEST_ASSERT_TRUE_MESSAGE(wifiPasswordProvisioned("12345678"),
                            "exactly 8 chars -> provisioned");
 }
 
 void test_long_password_is_provisioned(void)
 {
-  TEST_ASSERT_TRUE_MESSAGE(wifi_password_provisioned("a-much-longer-ap-password"),
+  TEST_ASSERT_TRUE_MESSAGE(wifiPasswordProvisioned("a-much-longer-ap-password"),
                            "well over 8 chars -> provisioned");
 }
 

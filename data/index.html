@@ -20,7 +20,7 @@
     <link rel="apple-touch-icon" href="/apple-touch-icon.png">
     <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
 
-    <link rel="stylesheet" href="style.css?v=9.01.0">
+    <link rel="stylesheet" href="style.css?v=11.01.0">
 </head>
 
 <body>
@@ -90,6 +90,13 @@
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
                 </button>
             </div>
+            <!-- The Haldex's own warnings (over-temperature, fault, limp, lamp). Hidden while
+                 the unit reports nothing. Filled by updateHaldexWarnings() in app.js. -->
+            <section class="card haldex-warning-card" id="haldexWarningCard" role="alert" hidden>
+                <h2>Haldex Warning</h2>
+                <p class="hint" id="haldexWarningText"></p>
+            </section>
+
             <section class="card hero-card">
                 <div class="hero-top">
                     <h2>Haldex Engagement</h2>
@@ -123,6 +130,7 @@
                         <div class="gauge-hero-sub">Now <span id="lockActual">--</span>%</div>
                     </div>
                 </div>
+                <p class="hint lock-gate-hint" id="lockGateHint" hidden></p>
             </section>
 
             <section class="card glance-card">
@@ -130,18 +138,29 @@
                     <summary>Customize tiles</summary>
                     <p class="hint">Pick which signals show at a glance. Saved in this browser.</p>
                     <div class="tile-options" id="dashTileOptions"></div>
+                    <p class="hint">Only the tiles this generation can fill are listed.</p>
+                    <div class="input-group live-refresh-group">
+                        <label for="optLiveRefresh">Live Data Refresh</label>
+                        <select id="optLiveRefresh" class="input-select">
+                            <option value="0">Normal - with the rest of the page</option>
+                            <option value="250">Fast - 4 times a second</option>
+                            <option value="200">Faster - 5 times a second</option>
+                            <option value="100">Fastest - 10 times a second</option>
+                        </select>
+                    </div>
+                    <p class="hint">Faster updates the live tiles, the gauge and the lock graph from a small extra request. It uses more of the controller's WiFi time, so step back down if the page gets slow.</p>
                 </details>
                 <div class="stat-grid stat-grid-dense">
                     <div class="stat-tile stat-tile-temp" data-signal="udsClutchTemp">
-                        <div class="stat-label">Clutch Temp</div>
+                        <div class="stat-label">Module Temp 2</div>
                         <div class="stat-value"><span id="udsClutchTemp">--</span><span class="stat-unit">C</span></div>
                     </div>
                     <div class="stat-tile stat-tile-temp" data-signal="udsModuleTemp">
-                        <div class="stat-label">Module Temp</div>
+                        <div class="stat-label">Module Temp 1</div>
                         <div class="stat-value"><span id="udsModuleTemp">--</span><span class="stat-unit">C</span></div>
                     </div>
                     <div class="stat-tile stat-tile-temp" data-signal="udsCoolingFinTemp">
-                        <div class="stat-label">Cooling Fin</div>
+                        <div class="stat-label">Fin Temp (model)</div>
                         <div class="stat-value"><span id="udsCoolingFinTemp">--</span><span class="stat-unit">C</span></div>
                     </div>
                     <div class="stat-tile" data-signal="speed">
@@ -163,12 +182,24 @@
                         <div class="stat-label">Boost</div>
                         <div class="stat-value"><span id="boost">--</span><span class="stat-unit">mbar</span></div>
                     </div>
+                    <div class="stat-tile stat-tile-temp" data-signal="coolantTemp">
+                        <div class="stat-label">Coolant Temp</div>
+                        <div class="stat-value"><span id="coolantTemp">--</span><span class="stat-unit">C</span></div>
+                    </div>
+                    <div class="stat-tile stat-tile-temp" data-signal="oilTemp">
+                        <div class="stat-label">Oil Temp</div>
+                        <div class="stat-value"><span id="oilTemp">--</span><span class="stat-unit">C</span></div>
+                    </div>
+                    <div class="stat-tile stat-tile-temp" data-signal="haldexTempC">
+                        <div class="stat-label">Haldex Temp</div>
+                        <div class="stat-value"><span id="haldexTempC">--</span><span class="stat-unit">C</span></div>
+                    </div>
                     <div class="stat-tile" data-signal="haldexEngagement">
                         <div class="stat-label">Reported</div>
                         <div class="stat-value"><span id="haldexEngagement">--</span><span class="stat-unit">%</span></div>
                     </div>
                     <div class="stat-tile stat-tile-uds" data-signal="udsClutchPWM">
-                        <div class="stat-label">Clutch PWM</div>
+                        <div class="stat-label">Pump Duty</div>
                         <div class="stat-value"><span id="udsClutchPWM">--</span><span class="stat-unit">%</span></div>
                     </div>
                     <div class="stat-tile" data-signal="steeringAngle">
@@ -185,14 +216,22 @@
                     <div class="status-chip" id="chipTempProtection"><span class="chip-dot"></span>Temp Protection</div>
                     <div class="status-chip" id="chipCouplingOpen"><span class="chip-dot"></span>Coupling Open</div>
                     <div class="status-chip" id="chipSpeedLimit"><span class="chip-dot"></span>Speed Limit</div>
-                    <div class="status-chip" id="chipClutch1"><span class="chip-dot"></span>Clutch 1: <span
+                    <div class="status-chip" id="chipClutch1"><span class="chip-dot"></span>Fault: <span
                             id="clutch1Report">--</span></div>
-                    <div class="status-chip" id="chipClutch2"><span class="chip-dot"></span>Clutch 2: <span
+                    <div class="status-chip" id="chipClutch2"><span class="chip-dot"></span>Plausibility: <span
                             id="clutch2Report">--</span></div>
+                    <div class="status-chip" id="chipLimpMode"><span class="chip-dot"></span>Limp Mode: <span
+                            id="limpMode">--</span></div>
+                    <div class="status-chip" id="chipAwdWarning"><span class="chip-dot"></span>AWD Lamp: <span
+                            id="awdWarning">--</span></div>
+                    <div class="status-chip" id="chipTempSensorFault"><span class="chip-dot"></span>Temp Sensor Fault: <span
+                            id="tempSensorFault">--</span></div>
+                    <div class="status-chip" id="chipFaultStored"><span class="chip-dot"></span>Fault Stored: <span
+                            id="faultStored">--</span></div>
                 </div>
 
                 <details class="more-info" id="udsDetails" style="display:none;">
-                    <summary>Full Haldex live data (UDS)</summary>
+                    <summary>Haldex live data (UDS, Gen5)</summary>
                     <p class="hint" id="udsStatus"></p>
                     <div class="stat-grid stat-grid-dense uds-more-grid">
                         <div class="stat-tile">
@@ -206,14 +245,19 @@
                                     class="stat-unit">A</span></div>
                         </div>
                         <div class="stat-tile">
-                            <div class="stat-label">Pump Voltage</div>
+                            <div class="stat-label" title="0x2BE9: worked out by the module, not measured">Pump Volt. (calc.)</div>
                             <div class="stat-value"><span id="udsClutchVoltage">--</span><span
                                     class="stat-unit">V</span></div>
                         </div>
                         <div class="stat-tile">
-                            <div class="stat-label">Blockage</div>
-                            <div class="stat-value"><span id="udsBlockagePct">--</span><span
+                            <div class="stat-label">Clutch Torque</div>
+                            <div class="stat-value"><span id="udsClutchTorquePct">--</span><span
                                     class="stat-unit">%</span></div>
+                        </div>
+                        <div class="stat-tile" id="udsAxleSpeedDiffTile">
+                            <div class="stat-label">Axle Speed Diff.</div>
+                            <div class="stat-value"><span id="udsAxleSpeedDiff">--</span><span
+                                    class="stat-unit">km/h</span></div>
                         </div>
                     </div>
                 </details>
@@ -226,7 +270,7 @@
                             <div class="stat-value"><span id="kwpOilTemp">--</span><span class="stat-unit">C</span></div>
                         </div>
                         <div class="stat-tile">
-                            <div class="stat-label">Plate Temp</div>
+                            <div class="stat-label">Plate Temp (model)</div>
                             <div class="stat-value"><span id="kwpPlateTemp">--</span><span class="stat-unit">C</span></div>
                         </div>
                         <div class="stat-tile">
@@ -234,23 +278,70 @@
                             <div class="stat-value"><span id="kwpSupplyVoltage">--</span><span class="stat-unit">V</span></div>
                         </div>
                         <div class="stat-tile">
-                            <div class="stat-label">Oil Pressure</div>
+                            <div class="stat-label" id="kwpOilPressureLabel">Pressure Target</div>
                             <div class="stat-value"><span id="kwpOilPressure">--</span><span class="stat-unit">bar</span></div>
                         </div>
                         <div class="stat-tile">
-                            <div class="stat-label">Est. Torque</div>
+                            <div class="stat-label">Torque Command</div>
                             <div class="stat-value"><span id="kwpEstTorque">--</span><span class="stat-unit">Nm</span></div>
                         </div>
                         <div class="stat-tile">
-                            <div class="stat-label">Clutch Duty</div>
+                            <div class="stat-label">Valve Duty</div>
                             <div class="stat-value"><span id="kwpClutchDuty">--</span><span class="stat-unit">%</span></div>
                         </div>
                         <div class="stat-tile">
                             <div class="stat-label">Valve Current</div>
                             <div class="stat-value"><span id="kwpClutchValveCurrent">--</span><span class="stat-unit">A</span></div>
                         </div>
+                        <div class="stat-tile">
+                            <div class="stat-label">Pump Duty</div>
+                            <div class="stat-value"><span id="kwpPumpDuty">--</span><span class="stat-unit">%</span></div>
+                        </div>
+                        <div class="stat-tile">
+                            <div class="stat-label">Pump Current</div>
+                            <div class="stat-value"><span id="kwpPumpCurrent">--</span><span class="stat-unit">A</span></div>
+                        </div>
                     </div>
                     <p class="hint" id="kwpStatus">Connecting...</p>
+                    <!-- Gen2 security login refused: saved on the controller, no more tries until reset. -->
+                    <div class="login-fault" id="kwpLoginFault" hidden>
+                        <strong>Gen2 security login refused</strong>
+                        <p id="kwpLoginFaultText"></p>
+                        <p class="hint">The controller has stopped trying, even after a reboot, because three wrong keys
+                            lock the module. Pump current, valve duty and valve current are not shown.</p>
+                        <button class="btn-secondary" id="kwpLoginRetryBtn" type="button">Allow one more try</button>
+                    </div>
+                </details>
+
+                <details class="more-info" id="fordDetails" style="display:none;">
+                    <summary>Haldex live data (Ford KWP)</summary>
+                    <div class="stat-grid stat-grid-dense uds-more-grid">
+                        <div class="stat-tile">
+                            <div class="stat-label">Oil Temp</div>
+                            <div class="stat-value"><span id="fordOilTemp">--</span><span class="stat-unit">C</span></div>
+                        </div>
+                        <div class="stat-tile">
+                            <div class="stat-label">Supply</div>
+                            <div class="stat-value"><span id="fordSupplyV">--</span><span class="stat-unit">V</span></div>
+                        </div>
+                        <div class="stat-tile">
+                            <div class="stat-label">Pressure</div>
+                            <div class="stat-value"><span id="fordPressure">--</span><span class="stat-unit" id="fordPressureUnit">bar</span></div>
+                        </div>
+                        <div class="stat-tile">
+                            <div class="stat-label">Pressure Target</div>
+                            <div class="stat-value"><span id="fordSetpoint">--</span><span class="stat-unit" id="fordSetpointUnit">bar</span></div>
+                        </div>
+                        <div class="stat-tile">
+                            <div class="stat-label">Valve Current</div>
+                            <div class="stat-value"><span id="fordValveCurrent">--</span><span class="stat-unit">A</span></div>
+                        </div>
+                        <div class="stat-tile">
+                            <div class="stat-label">Pump Current</div>
+                            <div class="stat-value"><span id="fordPumpCurrent">--</span><span class="stat-unit">A</span></div>
+                        </div>
+                    </div>
+                    <p class="hint" id="fordStatus">Connecting...</p>
                 </details>
 
                 <div class="glance-state-footer">
@@ -342,8 +433,7 @@
                     <li>Set your <strong>Generation</strong> to match the car.</li>
                     <li>Run the <strong>Learn</strong> (engine running, car stationary, Haldex CAN live).</li>
                     <li>Set <strong>Lock calibration</strong> to 1:1 using the learn chart.</li>
-                    <li>Optional: raise the <strong>Launch PWM floor</strong>.</li>
-                    <li>Not a TT Mk3? Check the <strong>Car geometry</strong> numbers (only affects the wheel slip readout).</li>
+                    <li>Check the <strong>Car geometry</strong> numbers (wheel slip readout and steering lock scale).</li>
                     <li>Still not smooth? Run <strong>Long Learn</strong> below, or edit the <strong>frame blocks</strong> by hand.</li>
                 </ol>
             </section>
@@ -357,13 +447,23 @@
                 <select id="haldexGeneration" class="input-select">
                     <option value="1">Generation 1</option>
                     <option value="2">Generation 2</option>
-                    <option value="3">Generation 3 - Volvo</option>
+                    <option value="21">Generation 2 - Volvo P2 (Pre-Facelift)</option>
+                    <option value="3">Generation 3 - Volvo P2 (Facelift)</option>
+                    <option value="31">Generation 3 - Volvo P1 (S40 / V50)</option>
                     <option value="4">Generation 4</option>
+                    <option value="41">Generation 4 - GM (Vauxhall / Opel)</option>
+                    <option value="43">Generation 4 - Volvo (P3)</option>
+                    <option value="44">Generation 4 - SAAB 9-3 XWD</option>
+                    <option value="45">Generation 4 - Ford Kuga (Mk1)</option>
+                    <option value="46">Generation 4 - Land Rover (Freelander 2 / Evoque) - untested</option>
                     <option value="50">Generation 5 (0CQ)</option>
                     <option value="52">Generation 5 (0CQ VAQ)</option>
                     <option value="51">Generation 5 (0AY)</option>
-                    <option value="41">Generation 4 - GM/SAAB</option>
+                    <option value="53">Generation 5 - Volvo (SPC 31380867)</option>
                 </select>
+                <p class="hint gen-error" id="genUnknownHint" hidden></p>
+                <p class="hint" id="genVolvoSaabHint" style="display:none;">Volvo and SAAB support is new, with starting values still to be confirmed from logs. CAN bus: <span id="canSpeedKbps">--</span> kbit/s. Changing to or from Volvo P2 (Pre-Facelift) switches the bus speed and restarts the controller.</p>
+                <p class="hint" id="genLandRoverHint" style="display:none;">Land Rover (Freelander 2 / Evoque) is untested: no car log yet, built from the Haldex unit's own firmware. Lock is sent as the DSC's torque request, and engagement shows the torque the unit commands (not measured).</p>
 
                 <div class="calib-head">
                     <h3 class="subsection-title">2 &middot; Learn Haldex</h3>
@@ -410,9 +510,9 @@
                     <button class="btn-danger" id="learnClear">Clear Learn Data</button>
                 </div>
 
-                <div class="toggle-group" style="margin-top: 12px;">
+                <div class="toggle-group" id="gen5CalibrationBlock" style="margin-top: 12px;">
                     <div class="calib-head">
-                        <h3 class="subsection-title" id="bpkCeilingLabel">3 &middot; Lock calibration</h3>
+                        <h3 class="subsection-title" id="bpkCeilingLabel">3 &middot; Lock calibration (0CQ / VAQ)</h3>
                         <button class="calib-info" type="button" data-info="ceiling" aria-label="About Lock calibration">i</button>
                     </div>
                     <p class="hint">Lines up the lock you command with the lock the Haldex actually delivers. Run a Learn, then adjust this until the Sent vs Returned line sits on the 1:1 diagonal. Not a power dial.</p>
@@ -420,24 +520,25 @@
                         <input type="range" id="bpkCeilingRange" min="100" max="500" step="10" value="220" class="slider" aria-labelledby="bpkCeilingLabel">
                         <div class="slider-value"><span id="bpkCeilingValue">220</span> Nm</div>
                     </div>
-
-                    <div class="calib-head">
-                        <h3 class="subsection-title" id="esp14MinFloorLabel">4 &middot; Launch PWM floor (experimental)</h3>
-                        <button class="calib-info" type="button" data-info="floor" aria-label="About Launch PWM floor">i</button>
-                    </div>
-                    <p class="hint">Optional. Holds a minimum clutch PWM under launch so engagement builds faster off the line. Leave at 0 unless you know you want it. Only applies while lock is commanded.</p>
-                    <div class="slider-container" id="esp14MinFloorContainer">
-                        <input type="range" id="esp14MinFloorRange" min="0" max="100" step="1" value="0" class="slider" aria-labelledby="esp14MinFloorLabel">
-                        <div class="slider-value"><span id="esp14MinFloorValue">0</span> %</div>
-                    </div>
                 </div>
+            </section>
+
+            <!-- Volvo P1 (gen 31): what we send and what the AWD module answers. Shown only
+                 for generation 31 (updateGenerationUi in app.js). -->
+            <section class="card" id="volvoP1Card" style="display:none;">
+                <h2>Volvo P1 Lock Inputs</h2>
+                <p class="hint">Stock passes the car's frames through untouched. Every other mode asks for a lock %,
+                    shown to the module as the car's own frames from a real full-lock reading: engine torque and pedal
+                    rise with the lock %, the engine at 4,500 rpm and the wheels at 39 km/h, so it answers with the
+                    ignition on and the car standing still.</p>
+                <p class="hint" id="volvoP1Live">Live: --</p>
             </section>
 
             <section class="card" id="geometrySection">
                 <div class="calib-head">
-                    <h3 class="subsection-title">5 &middot; Car geometry (optional)</h3>
+                    <h3 class="subsection-title">4 &middot; Car geometry (optional)</h3>
                 </div>
-                <p class="hint">Used only for the per-wheel slip readout on the Dashboard (how far each wheel is from the speed the steering says it should turn at). It does not change how the lock behaves. The defaults are for an <strong>Audi TT Mk3</strong>, so leave them alone for that car. For another car, take the numbers from its spec sheet or owner's manual (look under "Dimensions", "Track" and "Steering").</p>
+                <p class="hint">Used for the per-wheel slip readout on the Dashboard (how far each wheel is from the speed the steering says it should turn at) and the steering lock scale. Defaults for this generation: <strong id="vehicleDefaultsCar">Audi TT Mk3</strong>. Until you type your own figures in, they follow the generation. For another car, take the numbers from its spec sheet or owner's manual (look under "Dimensions", "Track" and "Steering").</p>
                 <div class="geo-grid">
                     <label class="geo-field" for="geoWheelbase">
                         <span class="geo-name">Wheelbase (mm)</span>
@@ -467,21 +568,21 @@
                 </div>
                 <div class="learn-controls">
                     <button class="btn-secondary" id="geoSave" type="button">Save geometry</button>
-                    <button class="btn-secondary" id="geoReset" type="button">Reset to Audi TT Mk3</button>
+                    <button class="btn-secondary" id="geoReset" type="button">Use defaults for this generation</button>
                 </div>
                 <p class="hint" id="geoStatus"></p>
             </section>
 
             <section class="card" id="longLearnSection">
                 <h2>Long Learn</h2>
-                <p class="hint">Advanced. Finds which frame blocks the Haldex actually needs, for a learn that will not come out clean. It first checks that every block on gives a smooth 100% sweep (on Gen5 0CQ / VAQ it may switch to BPK packing and raise the torque ceiling to get there), and takes two quick reads at 20, 40, 70 and 100% lock to measure the noise. Then it turns each extra block off on its own, reads the same points, and turns it back on: a block that changes the reading beyond the noise is needed, one that makes no difference stays off. A last sweep with all the no-effect blocks off together must match the reference, or every block is left on. Allow 6 to 8 minutes with the car stopped, engine running and Haldex CAN live. Cancelling puts back the old blocks, floor, torque ceiling and learn table.</p>
+                <p class="hint">Advanced. Finds which frames the Haldex needs from the controller in this car. First every frame is ours (as on the bench) and must reach full lock smoothly; on a 0CQ the retry may turn on Fix Hunting and raise the torque ceiling to get there. Then each block is swapped to the car's own frame on its own: if the lock drops below 90% at full command, that block stays ours. Then the car's IDs that have no block are let through; any that cut the lock are held back from the Haldex (up to 4, saved). A last sweep on the final set must reach full lock, or every block is left ours. Car stopped, engine running, Haldex CAN live, about 8 to 12 minutes; it stops and restores everything if the car moves. Note brake, handbrake and gear in the notes below: the report logs them. Cancelling puts back the old blocks, Fix Hunting, torque ceiling, held-back IDs and learn table.</p>
                 <div class="toggle-group">
                     <label class="toggle">
                         <input type="checkbox" id="longLearnTestAll">
                         <span class="toggle-slider"></span>
-                        <span class="toggle-label">Also test the lock-driven (core) blocks</span>
+                        <span class="toggle-label">Also test the core blocks</span>
                     </label>
-                    <p class="hint">Off: the lock-driven blocks are always sent and only the extra blocks are tested. On: those are tested too. That takes longer and can leave the Haldex with no lock command for part of a sweep.</p>
+                    <p class="hint">On: the lock-control (core) blocks are also swapped to the car's frame. Slower, and they will almost always cut the lock.</p>
                 </div>
                 <p class="hint" id="longLearnStatusText">--</p>
                 <div class="learn-progress-wrap" id="longLearnProgressWrap" style="display:none;">
@@ -492,11 +593,12 @@
                 </div>
                 <div class="ll-tracker" id="longLearnTracker" style="display:none;">
                     <div class="ll-row"><span class="ll-key">Phase</span><span class="ll-val" id="llPhase">--</span></div>
-                    <div class="ll-row"><span class="ll-key">Sweep</span><span class="ll-val" id="llSweep">--</span></div>
+                    <div class="ll-row"><span class="ll-key">Read</span><span class="ll-val" id="llSweep">--</span></div>
                     <div class="ll-row"><span class="ll-key">Testing</span><span class="ll-val" id="llTesting">--</span></div>
-                    <div class="ll-row"><span class="ll-key">PWM floor</span><span class="ll-val" id="llFloor">--</span></div>
-                    <div class="ll-row"><span class="ll-key">Torque ceiling</span><span class="ll-val" id="llBpk">--</span></div>
-                    <div class="ll-row"><span class="ll-key">Reference</span><span class="ll-val" id="llBaseline">--</span></div>
+                    <div class="ll-row"><span class="ll-key">All ours</span><span class="ll-val" id="llBaseline">--</span></div>
+                    <div class="ll-row"><span class="ll-key">Fix Hunting</span><span class="ll-val" id="llFix">--</span></div>
+                    <div class="ll-row"><span class="ll-key">Car at start</span><span class="ll-val" id="llCarState">--</span></div>
+                    <div class="ll-row"><span class="ll-key">Unknown car IDs</span><span class="ll-val" id="llUnlisted">--</span></div>
                     <div class="ll-row"><span class="ll-key">Elapsed</span><span class="ll-val" id="llElapsed">--</span></div>
                     <div class="learn-dual-bars">
                         <div class="learn-bar-row">
@@ -519,6 +621,7 @@
                 <div class="learn-controls">
                     <button class="btn-secondary" id="longLearnStart">Start Long Learn</button>
                     <button class="btn-secondary" id="longLearnCancel" style="display:none;">Cancel Long Learn</button>
+                    <button class="btn-secondary" id="longLearnClearHeld" type="button" style="display:none;">Let held-back IDs through</button>
                 </div>
 
                 <h3 class="subsection-title" style="margin-top:18px;">Chassis / car notes</h3>
@@ -532,7 +635,8 @@
             <section class="card" id="frameEditCard">
                 <details class="frame-edit-details" id="frameEditDetails">
                     <summary><span class="frame-edit-title">Frame blocks (advanced)</span></summary>
-                    <p class="hint">Turn editing of individual CAN frames on or off in normal (non-standalone) mode. A block that is off leaves the car's own frame untouched. Use it to find which edited frame upsets the learn. Changes apply at once and are saved. Only affects the selected generation.</p>
+                    <p class="hint">Ticked = ours: the controller sends its own whole frame for that ID and holds the car's copy back. Unticked = the car's own frame goes through untouched. The same in normal and standalone mode; Stock and Controller Disabled always pass the car's frames. Changes apply at once and are saved, for the selected generation only. Some lock-control blocks cannot be unticked.</p>
+                    <p class="hint" id="frameEditP1Hint" style="display:none;">Volvo P1: a ticked frame is made up by the controller, an unticked one is the car's own frame. Normal mode ticks the lock inputs by default (torque, rpm, wheel and road speed, brake, handbrake, pulse counters); torque, rpm and the speeds cannot be unticked there. In Standalone, untick them all and the module sees the real car, then tick them back one at a time on a drive to find the one it will not accept. Follow Brake and Follow Handbrake only reach the module through the controller's own frames.</p>
                     <div id="frameEditList" class="frame-edit-list">
                         <p class="hint">Not available for this generation.</p>
                     </div>
@@ -597,6 +701,17 @@
                     </div>
                     <p class="hint">Press: each tap advances to the next mode. Hold: button held forces the selected mode; releasing reverts.</p>
 
+                    <!-- Gen5 VW (MQB) only: shown by updateGenerationUi() for gens 50 / 51 / 52 -->
+                    <div id="driveModeForceBlock" style="display:none;">
+                        <label class="toggle">
+                            <input type="checkbox" id="driveModeForce">
+                            <span class="toggle-slider"></span>
+                            <span class="toggle-label">Use Drive Mode to Force Mode</span>
+                        </label>
+                        <div id="driveModeForceTable" class="drive-mode-table"></div>
+                        <p class="hint">Forces a mode from the car's drive mode select (Comfort, Sport, Race ...). N/A leaves the mode alone.</p>
+                    </div>
+
                     <div class="brightness-row" style="margin-top:10px;">
                         <span class="toggle-label">Force Mode Priority</span>
                         <select id="forceModesPriority" class="input-select">
@@ -608,14 +723,14 @@
                             <option value="5">Ext &gt; Hazard &gt; TC</option>
                         </select>
                     </div>
-                    <p class="hint">When multiple triggers are active simultaneously, the highest-priority one wins.</p>
+                    <p class="hint">When multiple triggers are active simultaneously, the highest-priority one wins. The drive mode select always comes last.</p>
 
-                    <h3 class="subsection-title">Brake / Handbrake Outputs</h3>
-                    <p class="hint">Drive the controller's brake/handbrake output pins from the matching input. "Follow" mirrors the input; "Invert" flips it (output active when the input is released). Leave off unless your wiring uses these pins.</p>
+                    <h3 class="subsection-title">Brake, Handbrake and ABS</h3>
+                    <p class="hint">Follow Brake and Follow Handbrake let the Haldex see the brake pedal and the handbrake, from the car's CAN or a switch wired to the input pin. A wired switch is also added to the car's frames in normal mode (Gen1/2/4/5), and both go into the frames the controller sends. With Follow Handbrake on, pulling the handbrake also opens the clutch. The Invert options only flip the input wire. Follow ABS (on by default) opens the clutch while the ABS is braking, as the Haldex itself would; turning it off lets the lock request overrule the ABS.</p>
                     <label class="toggle">
                         <input type="checkbox" id="followBrake">
                         <span class="toggle-slider"></span>
-                        <span class="toggle-label">Follow Brake Input</span>
+                        <span class="toggle-label">Follow Brake</span>
                     </label>
                     <label class="toggle">
                         <input type="checkbox" id="invertBrake">
@@ -625,12 +740,17 @@
                     <label class="toggle">
                         <input type="checkbox" id="followHandbrake">
                         <span class="toggle-slider"></span>
-                        <span class="toggle-label">Follow Handbrake Input</span>
+                        <span class="toggle-label">Follow Handbrake</span>
                     </label>
                     <label class="toggle">
                         <input type="checkbox" id="invertHandbrake">
                         <span class="toggle-slider"></span>
                         <span class="toggle-label">Invert Handbrake Input</span>
+                    </label>
+                    <label class="toggle">
+                        <input type="checkbox" id="followABS">
+                        <span class="toggle-slider"></span>
+                        <span class="toggle-label">Follow ABS</span>
                     </label>
                 </div>
             </section>
@@ -685,8 +805,9 @@
                         <span class="toggle-slider"></span>
                         <span class="toggle-label">Enable Live Diagnostics</span>
                     </label>
-                    <p class="hint">Polls the Haldex ECU for live data using whatever generation is set: Gen5 = UDS, Gen2/4 = KWP2000 over TP2.0. Requires Haldex CAN healthy.</p>
+                    <p class="hint">Polls the Haldex ECU for live data using whatever generation is set: Gen5 = UDS, Gen2/4 = KWP2000 over TP2.0, Ford Kuga = Ford KWP, Volvo = D2 oil temperature. Requires Haldex CAN healthy.</p>
                     <p class="hint">Note: this takes over the diagnostic channel. Leave it OFF when using VCDS or another diagnostic tool.</p>
+                    <p class="hint">On some cars this can log fault codes or light dash warnings (for example the AWD lamp). Switch it off if you see them.</p>
                     <h3 class="subsection-title">Buttons</h3>
                     <label class="toggle">
                         <input type="checkbox" id="disableOnboardButton">
@@ -820,7 +941,7 @@
 
             <section class="card">
                 <h2>Steering Gain Taper</h2>
-                <p class="hint">Reduces lock as steering angle grows so the rear axle is not fighting the front through tight corners (driveline windup). Gain stays 100% below the start angle and ramps down to the minimum at the full angle. Needs MQB steering-angle data; a stale or degraded signal leaves the gain at 100%.</p>
+                <p class="hint">Reduces lock as steering angle grows so the rear axle is not fighting the front through tight corners (driveline windup). Gain stays 100% below the start angle and ramps down to the minimum at the full angle. Runs on Gen2, Gen4 and Gen5 (0CQ, VAQ) with steering-angle data on the chassis CAN; a stale or degraded signal leaves the gain at 100%.</p>
 
                 <div class="toggle-group">
                     <label class="toggle">
@@ -844,6 +965,36 @@
                     <input type="range" id="steeringGainFloorRange" min="0" max="100" step="5" value="50" class="slider">
                     <div class="slider-value"><span id="steeringGainFloorValue">50</span> %</div>
                 </div>
+
+                <h3 class="subsection-title">Lock scale curve</h3>
+                <p class="hint">The five points the controller blends between, from the sliders above. Hold a point, then slide up or down to fine-tune its lock %. Let go to set it, or slide off the chart to cancel. The button at the top right opens it full screen. Changes are sent with Save Curve.</p>
+                <div class="steer-chart" id="steerChart"></div>
+
+                <h3 class="subsection-title">Throttle Override (rally)</h3>
+                <p class="hint">Stops the steering scale pulling lock out under hard acceleration or counter-steering. Below Start % pedal the scale works as normal; between Start % and Full % its reduction fades out; at Full % and above it is ignored and the full requested lock holds. The switch saves at once; the two numbers save with Save Curve.</p>
+                <div class="toggle-group">
+                    <label class="toggle">
+                        <input type="checkbox" id="steeringThrottleOverrideEnabled">
+                        <span class="toggle-slider"></span>
+                        <span class="toggle-label">Enable Throttle Override</span>
+                    </label>
+                </div>
+                <div class="override-grid" id="steeringThrottleOverrideTable">
+                    <label class="geo-field" for="steeringThrottleOverrideStart">
+                        <span class="geo-name">Start % (pedal)</span>
+                        <input type="number" id="steeringThrottleOverrideStart" class="input-number geo-input" min="0" max="99" step="1" value="40" inputmode="numeric">
+                    </label>
+                    <label class="geo-field" for="steeringThrottleOverrideFull">
+                        <span class="geo-name">Full % (pedal)</span>
+                        <input type="number" id="steeringThrottleOverrideFull" class="input-number geo-input" min="1" max="100" step="1" value="75" inputmode="numeric">
+                    </label>
+                </div>
+                <p class="hint" id="steeringOverrideLive"></p>
+                <div class="map-controls">
+                    <button class="btn-secondary" id="saveSteeringScale" type="button">Save Curve</button>
+                    <button class="btn-secondary" id="restoreSavedSteering" type="button" title="Back to the curve saved on the controller" disabled>Restore</button>
+                </div>
+                <p class="unsaved-note" id="steeringUnsaved" hidden>Unsaved changes. Save Curve sends them to the controller, Restore goes back to what it has saved.</p>
             </section>
         </div>
 
@@ -851,12 +1002,15 @@
             <section class="card">
                 <h2>Expert Editor</h2>
                 <p class="hint expert-lead">Tap a cell to edit. <strong>Press and hold</strong> a cell for
-                    multi-select.</p>
+                    multi-select. Select cells, then <strong>PT</strong> makes them pass-through.</p>
                 <details class="more-info expert-help">
                     <summary>More on multi-select</summary>
                     <p>Or tap <strong>Select cells</strong> below to start. In multi-select, tap cells or drag a box
                         across them - selected cells show as dots on the surface. Then Set Value applies one number to
                         all, or Smooth averages them out.</p>
+                    <p>PT (pass-through): in a PT area the car's own Haldex strategy is used, the same as Stock. A PT
+                        cell keeps its number underneath, so PT again on the same cells brings it back. In Standalone
+                        there is no car strategy to pass through, so PT = 0%.</p>
                 </details>
 
                 <div class="map-select-bar">
@@ -874,6 +1028,7 @@
                     <span class="sel-count" id="selCount">0 selected</span>
                     <button class="btn-secondary" id="selSetValue">Set Value</button>
                     <button class="btn-secondary" id="selSmooth">Smooth</button>
+                    <button class="btn-secondary" id="selTogglePT" title="Pass-through on / off for the selected cells">PT</button>
                     <button class="btn-secondary" id="selClear">Clear</button>
                 </div>
 
@@ -883,11 +1038,14 @@
                      drawTuneChart() as plain SVG (no libraries). -->
                 <div class="tune-chart" id="tuneChart"></div>
                 <div class="chart-legend" id="chartLegend"></div>
+                <p class="hint">Hold a point on the surface, then slide up or down to change it. Let go to set it, or slide off the chart to cancel. Grey points are PT. The button at the top right opens the chart full screen.</p>
 
-                <div class="map-controls">
+                <div class="map-controls three">
                     <button class="btn-primary" id="saveMap">Apply</button>
-                    <button class="btn-secondary" id="restoreDefaults">Restore Defaults</button>
+                    <button class="btn-secondary" id="restoreSavedMap" title="Back to the tune saved on the controller" disabled>Restore</button>
+                    <button class="btn-secondary" id="restoreDefaults">Defaults</button>
                 </div>
+                <p class="unsaved-note" id="mapUnsaved" hidden>Unsaved changes. Apply sends them to the controller, Restore goes back to what it has saved.</p>
 
                 <div class="map-library">
                     <label class="map-library-label" for="mapPreset">Maps</label>
@@ -929,6 +1087,24 @@
                         <span class="diag-value" id="diagHaldexCAN">--</span>
                     </div>
                 </div>
+
+                <h3 class="subsection-title">CAN Test</h3>
+                <p class="hint">The IDs each bus is receiving, newest first, with a count. Grey = nothing for 3 s. Loop Test: wire CHS to HDX first, then each bus sends one frame and the other must hear it.</p>
+                <div class="diag-grid">
+                    <div class="diag-item">
+                        <span class="diag-label">Chassis IDs:</span>
+                        <span class="diag-value can-ids allow-select" id="canIdsChassis">--</span>
+                    </div>
+                    <div class="diag-item">
+                        <span class="diag-label">Haldex IDs:</span>
+                        <span class="diag-value can-ids allow-select" id="canIdsHaldex">--</span>
+                    </div>
+                </div>
+                <div class="wifi-controls">
+                    <button class="btn-secondary" id="canLoopTestBtn" type="button">Loop Test</button>
+                    <button class="btn-secondary" id="canIdsClearBtn" type="button">Clear IDs</button>
+                </div>
+                <p class="hint" id="canLoopResult" hidden></p>
 
                 <h3 class="subsection-title">Live Signals</h3>
                 <div class="diag-grid">
@@ -985,9 +1161,54 @@
                         <span class="diag-value" id="diagBrakeFromCAN">--</span>
                     </div>
                     <div class="diag-item">
-                        <span class="diag-label">Handbrake (CAN):</span>
+                        <span class="diag-label">Handbrake (CAN):<span class="diag-sub" id="diagHandbrakeFromCANNote">Gen1/2/4 PQ, Gen5 MQB, SAAB, Volvo P1</span></span>
                         <span class="diag-value" id="diagHandbrakeFromCAN">--</span>
-                        <span class="diag-label" id="diagHandbrakeFromCANNote" style="font-size:0.75em;color:#888;">(Gen2/4 PQ, Gen5 MQB)</span>
+                    </div>
+                    <div class="diag-item">
+                        <span class="diag-label">ABS Braking (CAN):<span class="diag-sub">PQ Bremse_1, MQB ESP_21 - opens the clutch</span></span>
+                        <span class="diag-value" id="diagAbsBraking">--</span>
+                    </div>
+                </div>
+            </section>
+
+            <section class="card">
+                <h2>Fault Codes</h2>
+                <p class="hint">Reads and clears the Haldex module's own fault codes over its diagnostic protocol (<span id="dtcProtocol">--</span>). Gen1 is K-line only: use VCDS.</p>
+                <div class="wifi-controls">
+                    <button class="btn-secondary" id="dtcReadBtn" type="button">Read Fault Codes</button>
+                    <button class="btn-secondary" id="dtcClearBtn" type="button">Clear Fault Codes</button>
+                </div>
+                <p class="hint" id="dtcStatus">--</p>
+                <div id="dtcList" class="diag-grid allow-select"></div>
+            </section>
+
+            <section class="card" id="driveModeDiagCard" style="display:none;">
+                <h2>Drive Mode</h2>
+                <p class="hint">The car's drive mode select (MQB), read from the gateway's Charisma frames.</p>
+                <div class="diag-grid">
+                    <div class="diag-item">
+                        <span class="diag-label">Drive Profile:</span>
+                        <span class="diag-value" id="diagDriveProfile">--</span>
+                    </div>
+                    <div class="diag-item">
+                        <span class="diag-label">Read From:</span>
+                        <span class="diag-value" id="diagDriveSource">--</span>
+                    </div>
+                    <div class="diag-item">
+                        <span class="diag-label">Car Asks Haldex For:</span>
+                        <span class="diag-value" id="diagDriveHaldexRequest">--</span>
+                    </div>
+                    <div class="diag-item">
+                        <span class="diag-label">Car Asks VAQ For:</span>
+                        <span class="diag-value" id="diagDriveVaqRequest">--</span>
+                    </div>
+                    <div class="diag-item">
+                        <span class="diag-label">Haldex Reports:</span>
+                        <span class="diag-value" id="diagDriveHaldexReport">--</span>
+                    </div>
+                    <div class="diag-item">
+                        <span class="diag-label">Forcing:</span>
+                        <span class="diag-value" id="diagDriveForcing">--</span>
                     </div>
                 </div>
             </section>
@@ -1066,11 +1287,23 @@
                     <span class="toggle-slider"></span>
                     <span class="toggle-label">Allow gauges to change settings</span>
                 </label>
+                <div class="input-group">
+                    <label for="canRelay">Relay CAN frames to gauges</label>
+                    <select id="canRelay" class="input-select">
+                        <option value="0">Off</option>
+                        <option value="1">Every frame</option>
+                        <option value="2">Each ID up to 50 per second</option>
+                        <option value="3">Each ID up to 20 per second</option>
+                        <option value="4">Each ID up to 10 per second</option>
+                    </select>
+                </div>
+                <p class="hint">Sends every frame from the car's CAN to can2gauge gauges over WiFi, so a gauge with no CAN wire reads the car as if it were wired.</p>
+                <p class="hint" id="canRelayStatus"></p>
             </section>
 
             <section class="card">
                 <h2>Backup &amp; Restore</h2>
-                <p class="hint">Saves the Expert tune, frame blocks, settings and WiFi names to a JSON file. Do this before a firmware update. Import puts everything back in one go. WiFi passwords are never written to the file: after an import you re-enter them once if any were set.</p>
+                <p class="hint">Saves the Expert tune, map slots, steering scale, settings, frame blocks (every generation, both modes), the IDs Long Learn holds back, the learn table and the WiFi names to a JSON file. Do this before a firmware update. Older backup files still import. Each step is checked and the import stops with a reason if one is refused. WiFi passwords and the Bluetooth pairing code are never written to the file: after an import you re-enter a WiFi password only if its network name changed.</p>
                 <p class="hint" id="backupStatus">No backup taken this session.</p>
                 <div class="wifi-controls">
                     <button class="btn-secondary" id="backupExport">Export Config</button>
@@ -1289,7 +1522,7 @@
             </div>
         </div>
 
-        <script src="./app.js?v=9.01.0" type="text/javascript"></script>
+        <script src="./app.js?v=11.01.0" type="text/javascript"></script>
         <!-- add version query param to force cache refresh on updates-->
     </div>
 </body>

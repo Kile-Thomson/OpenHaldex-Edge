@@ -7,6 +7,13 @@ on: [push, pull_request]
 permissions:
   contents: read
 
+# platformio.ini sets core_dir to a Windows path (C:/.platformio-openhaldex) so the
+# rebuilt Espressif libraries stay out of the PlatformIO folder other projects share.
+# On the Linux runner that path is meaningless, so point PlatformIO at the cached
+# folder here. The environment variable takes priority over platformio.ini.
+env:
+  PLATFORMIO_CORE_DIR: /home/runner/.platformio
+
 jobs:
   firmware-build:
     name: Firmware build (esp32c6)

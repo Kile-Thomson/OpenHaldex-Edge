@@ -31,8 +31,8 @@ static void printMemoryReport()
         (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
         (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
   twai_status_info_t s0 = {}, s1 = {};
-  twai_get_status_info_v2(twai_bus_0, &s0);
-  twai_get_status_info_v2(twai_bus_1, &s1);
+  twai_get_status_info_v2(twaiBus0, &s0);
+  twai_get_status_info_v2(twaiBus1, &s1);
   DEBUG("MEM: CAN rx missed/overrun chassis %lu/%lu, haldex %lu/%lu",
         s0.rx_missed_count, s0.rx_overrun_count, s1.rx_missed_count, s1.rx_overrun_count);
   const UBaseType_t n = uxTaskGetNumberOfTasks();
@@ -69,8 +69,11 @@ void setup()
   readEEP();        // read previously stored settings in EEPROM
   setupIO();        // setup IO
   setupCAN();       // bring CAN online
+  const bool selfTest = bootSelfTestCheck(); // mode button held at power-up? LED colour cycle, waits for release (before setupButtons)
   setupButtons();   // setup mode & external mode buttons
   setupTasks();     // setup tasks
+  if (selfTest)
+    bootSelfTestStart(); // CAN loop test on the LED (needs the receive tasks running)
   setupWiFi();      // setup WiFi
   setupWebServer(); // setup WebServer
   setupAPI();       // setup API handling for WebServer
@@ -81,36 +84,34 @@ void setup()
   // Power management: when CAN sleep is enabled, scale CPU frequency down
   if (canSleepEnabled)
   {
-    esp_pm_config_t pm_cfg = {
+    esp_pm_config_t pmCfg = {
         .max_freq_mhz = 160,
         // Aggressive: drop CPU lower limit to 10MHz (XTAL/N) for deeper idle.
         .min_freq_mhz = canSleepAggressive ? 10 : 40,
-        // Automatic light sleep is DISABLED. On the C6 there is no armed GPIO
-        // wake source for light sleep, and the TWAI domain power-gates on sleep
-        // (setupCAN, sleep_allow_pd) and can come back stopped with nothing to
-        // wake it - the module goes dead mid-drive until a physical replug.
-        // The low-power feature still saves power by shutting down WiFi+LED (and
-        // parking the transceivers in aggressive mode) while the CPU keeps
-        // running, so the RX task, fps counter, and wake ISR stay live and the
-        // box can always recover on its own. CPU frequency scaling (DFS) below
-        // the max is still active for idle power savings.
+        // Edge: automatic light sleep is OFF. On the C6 there is no armed GPIO
+        // wake source for light sleep, and a power-gated TWAI domain can come
+        // back stopped with nothing to wake it - the module goes dead mid-drive
+        // until a replug (setupCAN now sets sleep_allow_pd = 0, so the domain is
+        // never gated, and light sleep stays off as well). Low power
+        // still saves power by shutting down WiFi + LED (and parking the
+        // transceivers in aggressive mode) while the CPU keeps running, so the
+        // RX task, fps counter and wake ISR stay live. CPU frequency scaling
+        // below the max is still active.
         .light_sleep_enable = false,
     };
-    esp_err_t pm_err = esp_pm_configure(&pm_cfg);
-    if (pm_err != ESP_OK)
+    esp_err_t pmErr = esp_pm_configure(&pmCfg);
+    if (pmErr != ESP_OK)
     {
-      DEBUG("ESP Power Management Failed: %d (continuing without CPU frequency scaling)", (int)pm_err);
+      DEBUG("ESP Power Management Failed: %d (continuing without CPU frequency scaling)", (int)pmErr);
     }
 
-    // Hold light sleep OFF while the module is awake. Automatic light sleep can
-    // power down the TWAI power domain (setupCAN sets sleep_allow_pd); if the
-    // restore ever fails the CAN controller comes back stopped and the Haldex
-    // loses its frame feed - loss of drive. This lock blocks incidental light
-    // sleep during live driving. The low-power state machine in updateTriggers
-    // releases it only when it DELIBERATELY sleeps (5 min idle, no clients) and
-    // re-acquires it on wake, so the shipped low-power feature is unchanged.
+    // Automatic light sleep can power down the TWAI domain (sleep_allow_pd in
+    // setupCAN). Hold a no-light-sleep lock while the module is awake so that
+    // can't happen with the car running; updateTriggers releases it only when
+    // the low-power state machine deliberately sleeps, and takes it back on wake.
+    // Edge: kept as a second guard in case light_sleep_enable is ever turned on.
     esp_pm_lock_handle_t lk = nullptr;
-    if (esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "can_live", &lk) == ESP_OK)
+    if (esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "can_awake", &lk) == ESP_OK)
     {
       pmNoLightSleepLock = (void *)lk;
       esp_pm_lock_acquire(lk); // awake at boot
@@ -133,6 +134,8 @@ void loop()
 
   otaRollbackTick(); // confirm a freshly-installed OTA image once the device has proven itself
 
+  checkCanSpeedChange(); // generation now needs a different CAN speed (Volvo P2 Gen2 = 250k)? save and restart
+
 #if debugMemory
   {
     static uint32_t nextMemReport = 15000; // after WiFi, web server, ESP-NOW and BLE have all started
@@ -144,23 +147,11 @@ void loop()
   }
 #endif
 
-  { // temp counters for debugging, just left in because they can be useful for testing timing of various functions/tasks
+  { // loop counter 0..5 - Gen4.1 standalone sends it in one frame (StandaloneCAN.cpp)
     tempCounter++;
     if (tempCounter > 5)
     {
       tempCounter = 0;
-      tempCounter1++;
-    }
-
-    if (tempCounter1 > 10)
-    {
-      tempCounter1 = 0;
-      tempCounter2++;
-    }
-
-    if (tempCounter2 > 254)
-    {
-      tempCounter2 = 0;
     }
   }
 
@@ -185,10 +176,10 @@ void loop()
     // just here to show a visual indication of the WiFi reboot
     for (int i = 0; i <= 3; i++)
     {
-      strip.setLedColorData(led_channel, ledBrightness, ledBrightness, ledBrightness);
+      strip.setLedColorData(ledChannel, ledBrightness, ledBrightness, ledBrightness);
       strip.show();
       vTaskDelay(pdMS_TO_TICKS(50));
-      strip.setLedColorData(led_channel, 0, 0, 0);
+      strip.setLedColorData(ledChannel, 0, 0, 0);
       strip.show();
       vTaskDelay(pdMS_TO_TICKS(50));
     }

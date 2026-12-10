@@ -1,4 +1,4 @@
-// Tests for is_captive_probe() in src/OpenHaldexC6_Calculations.cpp.
+// Tests for isCaptiveProbe() in src/OpenHaldexC6_Calculations.cpp.
 //
 // The device is an offline car AP with no uplink. When a phone joins it, the
 // phone OS fires a connectivity probe ("is there internet here?"). If the web
@@ -7,7 +7,7 @@
 // and goes dark, or shows "Sign in to WiFi". Either way the user loses cellular
 // messages, calls, and the ability to fetch OTA files.
 //
-// is_captive_probe() picks those probe URLs out of the onNotFound handler so it
+// isCaptiveProbe() picks those probe URLs out of the onNotFound handler so it
 // can answer them with a bare 404 ("no internet, not captive"), which keeps the
 // phone's cellular alive. These tests pin exactly which paths count as probes
 // and the match rules (case-insensitive, query-string tolerant, no prefix
@@ -25,49 +25,49 @@ void tearDown(void) {}
 
 void test_android_generate_204(void)
 {
-  TEST_ASSERT_TRUE_MESSAGE(is_captive_probe("/generate_204"),
+  TEST_ASSERT_TRUE_MESSAGE(isCaptiveProbe("/generate_204"),
                            "Android /generate_204 must be treated as a probe");
 }
 
 void test_android_gen_204(void)
 {
-  TEST_ASSERT_TRUE_MESSAGE(is_captive_probe("/gen_204"),
+  TEST_ASSERT_TRUE_MESSAGE(isCaptiveProbe("/gen_204"),
                            "Android /gen_204 must be treated as a probe");
 }
 
 void test_apple_hotspot_detect(void)
 {
-  TEST_ASSERT_TRUE_MESSAGE(is_captive_probe("/hotspot-detect.html"),
+  TEST_ASSERT_TRUE_MESSAGE(isCaptiveProbe("/hotspot-detect.html"),
                            "Apple /hotspot-detect.html must be treated as a probe");
 }
 
 void test_apple_library_success(void)
 {
-  TEST_ASSERT_TRUE_MESSAGE(is_captive_probe("/library/test/success.html"),
+  TEST_ASSERT_TRUE_MESSAGE(isCaptiveProbe("/library/test/success.html"),
                            "Apple /library/test/success.html must be treated as a probe");
 }
 
 void test_windows_ncsi(void)
 {
-  TEST_ASSERT_TRUE_MESSAGE(is_captive_probe("/ncsi.txt"),
+  TEST_ASSERT_TRUE_MESSAGE(isCaptiveProbe("/ncsi.txt"),
                            "Windows /ncsi.txt must be treated as a probe");
 }
 
 void test_windows_connecttest(void)
 {
-  TEST_ASSERT_TRUE_MESSAGE(is_captive_probe("/connecttest.txt"),
+  TEST_ASSERT_TRUE_MESSAGE(isCaptiveProbe("/connecttest.txt"),
                            "Windows /connecttest.txt must be treated as a probe");
 }
 
 void test_firefox_canonical(void)
 {
-  TEST_ASSERT_TRUE_MESSAGE(is_captive_probe("/canonical.html"),
+  TEST_ASSERT_TRUE_MESSAGE(isCaptiveProbe("/canonical.html"),
                            "Firefox /canonical.html must be treated as a probe");
 }
 
 void test_firefox_success_txt(void)
 {
-  TEST_ASSERT_TRUE_MESSAGE(is_captive_probe("/success.txt"),
+  TEST_ASSERT_TRUE_MESSAGE(isCaptiveProbe("/success.txt"),
                            "Firefox /success.txt must be treated as a probe");
 }
 
@@ -75,15 +75,15 @@ void test_firefox_success_txt(void)
 
 void test_case_insensitive(void)
 {
-  TEST_ASSERT_TRUE_MESSAGE(is_captive_probe("/GENERATE_204"),
+  TEST_ASSERT_TRUE_MESSAGE(isCaptiveProbe("/GENERATE_204"),
                            "probe match must be case-insensitive");
-  TEST_ASSERT_TRUE_MESSAGE(is_captive_probe("/Hotspot-Detect.HTML"),
+  TEST_ASSERT_TRUE_MESSAGE(isCaptiveProbe("/Hotspot-Detect.HTML"),
                            "mixed-case probe path must still match");
 }
 
 void test_query_string_tolerated(void)
 {
-  TEST_ASSERT_TRUE_MESSAGE(is_captive_probe("/generate_204?foo=bar"),
+  TEST_ASSERT_TRUE_MESSAGE(isCaptiveProbe("/generate_204?foo=bar"),
                            "a trailing query string must not defeat the match");
 }
 
@@ -92,25 +92,25 @@ void test_query_string_tolerated(void)
 void test_prefix_does_not_false_match(void)
 {
   // A real route that merely starts with a probe name must not be swallowed.
-  TEST_ASSERT_FALSE_MESSAGE(is_captive_probe("/generate_204_extra"),
+  TEST_ASSERT_FALSE_MESSAGE(isCaptiveProbe("/generate_204_extra"),
                             "a longer path sharing the probe prefix must not match");
 }
 
 void test_real_routes_not_probes(void)
 {
-  TEST_ASSERT_FALSE_MESSAGE(is_captive_probe("/"),
+  TEST_ASSERT_FALSE_MESSAGE(isCaptiveProbe("/"),
                             "the dashboard root is not a probe");
-  TEST_ASSERT_FALSE_MESSAGE(is_captive_probe("/index.html"),
+  TEST_ASSERT_FALSE_MESSAGE(isCaptiveProbe("/index.html"),
                             "the dashboard page is not a probe");
-  TEST_ASSERT_FALSE_MESSAGE(is_captive_probe("/api/dashboard"),
+  TEST_ASSERT_FALSE_MESSAGE(isCaptiveProbe("/api/dashboard"),
                             "an API route is not a probe");
-  TEST_ASSERT_FALSE_MESSAGE(is_captive_probe("/setup"),
+  TEST_ASSERT_FALSE_MESSAGE(isCaptiveProbe("/setup"),
                             "the first-run setup page is not a probe");
 }
 
 void test_null_is_not_probe(void)
 {
-  TEST_ASSERT_FALSE_MESSAGE(is_captive_probe(nullptr),
+  TEST_ASSERT_FALSE_MESSAGE(isCaptiveProbe(nullptr),
                             "a NULL path must be safe and not a probe");
 }
 

@@ -1,6 +1,6 @@
 // Characterization tests for geometry-compensated per-corner slip.
 //
-// Pins compute_corner_slip() in src/OpenHaldexC6_Calculations.cpp: given four raw
+// Pins computeCornerSlip() in src/OpenHaldexC6_Calculations.cpp: given four raw
 // ABS wheel-speed counts [FL, FR, RL, RR], a signed steering-wheel angle, the rack
 // ratio and car geometry, it reports each corner's slip % (int8) relative to the
 // speed Ackermann geometry predicts for that corner's turn radius. A red assertion
@@ -27,7 +27,7 @@ void test_straight_all_equal_zero(void)
 {
   const uint16_t w[4] = {2000, 2000, 2000, 2000};
   int8_t slip[4];
-  bool ok = compute_corner_slip(w, 0, RATIO, WB, TF, TR, MIN_RAW, slip);
+  bool ok = computeCornerSlip(w, 0, RATIO, WB, TF, TR, MIN_RAW, slip);
   TEST_ASSERT_TRUE(ok);
   for (int i = 0; i < 4; i++)
     TEST_ASSERT_EQUAL_INT8_MESSAGE(0, slip[i], "equal speeds on a straight -> no slip");
@@ -40,7 +40,7 @@ void test_straight_one_fast_reads_positive_and_is_max(void)
   // negative because slip is measured against the four-wheel mean.
   const uint16_t w[4] = {2200, 2000, 2000, 2000};
   int8_t slip[4];
-  bool ok = compute_corner_slip(w, 0, RATIO, WB, TF, TR, MIN_RAW, slip);
+  bool ok = computeCornerSlip(w, 0, RATIO, WB, TF, TR, MIN_RAW, slip);
   TEST_ASSERT_TRUE(ok);
   TEST_ASSERT_TRUE_MESSAGE(slip[0] > 0, "the fast wheel reads positive slip");
   TEST_ASSERT_TRUE_MESSAGE(slip[0] > slip[1] && slip[0] > slip[2] && slip[0] > slip[3],
@@ -53,7 +53,7 @@ void test_positive_slip_clamps_to_127(void)
 {
   const uint16_t w[4] = {60000, 1000, 1000, 1000};
   int8_t slip[4];
-  bool ok = compute_corner_slip(w, 0, RATIO, WB, TF, TR, MIN_RAW, slip);
+  bool ok = computeCornerSlip(w, 0, RATIO, WB, TF, TR, MIN_RAW, slip);
   TEST_ASSERT_TRUE(ok);
   TEST_ASSERT_EQUAL_INT8_MESSAGE(127, slip[0], "runaway wheel clamps at +127");
 }
@@ -62,7 +62,7 @@ void test_stopped_wheel_clamps_to_minus_100(void)
 {
   const uint16_t w[4] = {0, 3000, 3000, 3000};
   int8_t slip[4];
-  bool ok = compute_corner_slip(w, 0, RATIO, WB, TF, TR, MIN_RAW, slip);
+  bool ok = computeCornerSlip(w, 0, RATIO, WB, TF, TR, MIN_RAW, slip);
   TEST_ASSERT_TRUE(ok);
   TEST_ASSERT_EQUAL_INT8_MESSAGE(-100, slip[0], "a fully stopped wheel clamps at -100");
 }
@@ -71,7 +71,7 @@ void test_too_slow_returns_false_and_zeroes(void)
 {
   const uint16_t w[4] = {100, 100, 100, 100}; // mean below MIN_RAW
   int8_t slip[4] = {9, 9, 9, 9};
-  bool ok = compute_corner_slip(w, 0, RATIO, WB, TF, TR, MIN_RAW, slip);
+  bool ok = computeCornerSlip(w, 0, RATIO, WB, TF, TR, MIN_RAW, slip);
   TEST_ASSERT_FALSE_MESSAGE(ok, "below the speed floor is not trusted");
   for (int i = 0; i < 4; i++)
     TEST_ASSERT_EQUAL_INT8_MESSAGE(0, slip[i], "slip zeroed when untrusted");
@@ -81,13 +81,13 @@ void test_degenerate_geometry_returns_false(void)
 {
   const uint16_t w[4] = {2000, 2000, 2000, 2000};
   int8_t slip[4];
-  TEST_ASSERT_FALSE_MESSAGE(compute_corner_slip(w, 0, RATIO, 0, TF, TR, MIN_RAW, slip),
+  TEST_ASSERT_FALSE_MESSAGE(computeCornerSlip(w, 0, RATIO, 0, TF, TR, MIN_RAW, slip),
                             "zero wheelbase is rejected");
-  TEST_ASSERT_FALSE_MESSAGE(compute_corner_slip(w, 0, 0.5f, WB, TF, TR, MIN_RAW, slip),
+  TEST_ASSERT_FALSE_MESSAGE(computeCornerSlip(w, 0, 0.5f, WB, TF, TR, MIN_RAW, slip),
                             "sub-unity steering ratio is rejected");
-  TEST_ASSERT_FALSE_MESSAGE(compute_corner_slip(w, 0, RATIO, WB, 0, TR, MIN_RAW, slip),
+  TEST_ASSERT_FALSE_MESSAGE(computeCornerSlip(w, 0, RATIO, WB, 0, TR, MIN_RAW, slip),
                             "zero front track is rejected");
-  TEST_ASSERT_FALSE_MESSAGE(compute_corner_slip(w, 0, RATIO, WB, TF, 0, MIN_RAW, slip),
+  TEST_ASSERT_FALSE_MESSAGE(computeCornerSlip(w, 0, RATIO, WB, TF, 0, MIN_RAW, slip),
                             "zero rear track is rejected");
 }
 
@@ -100,7 +100,7 @@ void test_right_turn_equal_speeds_inner_reads_positive(void)
   // wheel / 15.6 = ~10 deg road angle.
   const uint16_t w[4] = {2000, 2000, 2000, 2000};
   int8_t slip[4];
-  bool ok = compute_corner_slip(w, 1560, RATIO, WB, TF, TR, MIN_RAW, slip);
+  bool ok = computeCornerSlip(w, 1560, RATIO, WB, TF, TR, MIN_RAW, slip);
   TEST_ASSERT_TRUE(ok);
   TEST_ASSERT_TRUE_MESSAGE(slip[1] > 0 && slip[3] > 0, "right (inner) wheels read positive");
   TEST_ASSERT_TRUE_MESSAGE(slip[0] < 0 && slip[2] < 0, "left (outer) wheels read negative");
@@ -110,7 +110,7 @@ void test_left_turn_mirrors_right(void)
 {
   const uint16_t w[4] = {2000, 2000, 2000, 2000};
   int8_t slip[4];
-  bool ok = compute_corner_slip(w, -1560, RATIO, WB, TF, TR, MIN_RAW, slip);
+  bool ok = computeCornerSlip(w, -1560, RATIO, WB, TF, TR, MIN_RAW, slip);
   TEST_ASSERT_TRUE(ok);
   TEST_ASSERT_TRUE_MESSAGE(slip[0] > 0 && slip[2] > 0, "left (inner) wheels read positive");
   TEST_ASSERT_TRUE_MESSAGE(slip[1] < 0 && slip[3] < 0, "right (outer) wheels read negative");
@@ -136,7 +136,7 @@ void test_geometry_matched_speeds_read_near_zero(void)
       (uint16_t)(base * rad_rl / meanR + 0.5f),
       (uint16_t)(base * rad_rr / meanR + 0.5f)};
   int8_t slip[4];
-  bool ok = compute_corner_slip(w, 1560, RATIO, WB, TF, TR, MIN_RAW, slip);
+  bool ok = computeCornerSlip(w, 1560, RATIO, WB, TF, TR, MIN_RAW, slip);
   TEST_ASSERT_TRUE(ok);
   for (int i = 0; i < 4; i++)
   {

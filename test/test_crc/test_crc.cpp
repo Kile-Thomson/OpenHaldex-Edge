@@ -1,6 +1,6 @@
 // Characterization tests for the OpenHaldex pure-function checksum core.
 //
-// These pin the CURRENT byte-level outputs of crc8_autosar() and
+// These pin the CURRENT byte-level outputs of crc8Autosar() and
 // NOTE (v9): the E2E CRC appends the counter-indexed DataID byte LAST (upstream
 // verified this against 4,400+ frames on 13 IDs of a real MQB capture; the older
 // DataID-first order was wrong). The goldens below are the DataID-last results.
@@ -18,7 +18,7 @@
 
 // Real functions under test — defined in src/OpenHaldexC6_globals.cpp,
 // compiled into the native binary alongside this test.
-extern uint8_t crc8_autosar(uint8_t *data, uint8_t len);
+extern uint8_t crc8Autosar(uint8_t *data, uint8_t len);
 extern uint8_t calcChecksum(uint8_t *frame, const uint8_t *idSeq);
 
 // Real DataID identification sequences (src/OpenHaldexC6_globals.cpp).
@@ -33,47 +33,47 @@ void setUp(void) {}
 void tearDown(void) {}
 
 // ---------------------------------------------------------------------------
-// crc8_autosar — raw CRC8/AUTOSAR (poly 0x2F, init 0xFF, xorout 0xFF)
+// crc8Autosar - raw CRC8/AUTOSAR (poly 0x2F, init 0xFF, xorout 0xFF)
 // ---------------------------------------------------------------------------
 
 void test_crc8_empty_is_init_xor(void) {
   // len 0: no bytes processed -> 0xFF ^ 0xFF.
-  uint8_t crc = crc8_autosar(nullptr, 0);
-  TEST_ASSERT_EQUAL_HEX8_MESSAGE(0x00, crc, "crc8_autosar({}, 0) wire byte changed");
+  uint8_t crc = crc8Autosar(nullptr, 0);
+  TEST_ASSERT_EQUAL_HEX8_MESSAGE(0x00, crc, "crc8Autosar({}, 0) wire byte changed");
 }
 
 void test_crc8_single_00(void) {
   uint8_t d[] = {0x00};
-  TEST_ASSERT_EQUAL_HEX8_MESSAGE(0xBD, crc8_autosar(d, 1),
-                                 "crc8_autosar({0x00}) wire byte changed");
+  TEST_ASSERT_EQUAL_HEX8_MESSAGE(0xBD, crc8Autosar(d, 1),
+                                 "crc8Autosar({0x00}) wire byte changed");
 }
 
 void test_crc8_single_FF(void) {
   uint8_t d[] = {0xFF};
-  TEST_ASSERT_EQUAL_HEX8_MESSAGE(0xFF, crc8_autosar(d, 1),
-                                 "crc8_autosar({0xFF}) wire byte changed");
+  TEST_ASSERT_EQUAL_HEX8_MESSAGE(0xFF, crc8Autosar(d, 1),
+                                 "crc8Autosar({0xFF}) wire byte changed");
 }
 
 void test_crc8_ascending_8(void) {
   uint8_t d[] = {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07};
-  TEST_ASSERT_EQUAL_HEX8_MESSAGE(0xFC, crc8_autosar(d, 8),
-                                 "crc8_autosar(0..7) wire byte changed");
+  TEST_ASSERT_EQUAL_HEX8_MESSAGE(0xFC, crc8Autosar(d, 8),
+                                 "crc8Autosar(0..7) wire byte changed");
 }
 
 void test_crc8_frame_like_8(void) {
   uint8_t d[] = {0x52, 0x70, 0x00, 0x00, 0x00, 0x64, 0x0F, 0xAE};
-  TEST_ASSERT_EQUAL_HEX8_MESSAGE(0x82, crc8_autosar(d, 8),
-                                 "crc8_autosar(frame-like) wire byte changed");
+  TEST_ASSERT_EQUAL_HEX8_MESSAGE(0x82, crc8Autosar(d, 8),
+                                 "crc8Autosar(frame-like) wire byte changed");
 }
 
 void test_crc8_all_FF_8(void) {
   uint8_t d[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-  TEST_ASSERT_EQUAL_HEX8_MESSAGE(0xC6, crc8_autosar(d, 8),
-                                 "crc8_autosar({0xFF x8}) wire byte changed");
+  TEST_ASSERT_EQUAL_HEX8_MESSAGE(0xC6, crc8Autosar(d, 8),
+                                 "crc8Autosar({0xFF x8}) wire byte changed");
 }
 
 // ---------------------------------------------------------------------------
-// calcChecksum — prepends idSeq[frame[1]&0x0F] then crc8_autosar over 8 bytes.
+// calcChecksum - prepends idSeq[frame[1]&0x0F] then crc8Autosar over 8 bytes.
 // Exercises several real ID sequences and several alive-counter values.
 // ---------------------------------------------------------------------------
 

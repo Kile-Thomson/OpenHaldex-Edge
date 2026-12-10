@@ -24,3 +24,12 @@ typedef void *QueueHandle_t;
 #ifndef portTICK_PERIOD_MS
 #define portTICK_PERIOD_MS 1
 #endif
+
+// Spinlock critical sections (portmacro.h on target). Single-threaded on the
+// host, so they do nothing.
+typedef struct { uint32_t owner; uint32_t count; } portMUX_TYPE;
+#ifndef portMUX_INITIALIZER_UNLOCKED
+#define portMUX_INITIALIZER_UNLOCKED {0, 0}
+#endif
+#define portENTER_CRITICAL(mux) ((void)(mux))
+#define portEXIT_CRITICAL(mux) ((void)(mux))

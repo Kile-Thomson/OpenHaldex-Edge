@@ -6,27 +6,27 @@
 
 #include <OpenHaldexC6_Calculations.h>
 
-extern float get_lock_target_adjustment();
-extern uint8_t get_lock_target_adjusted_value(uint8_t value, bool invert);
+extern float getLockTargetAdjustment();
+extern uint8_t getLockTargetAdjustedValue(uint8_t value, bool invert);
 
 static void reset(void)
 {
   state.mode = MODE_5050;
-  state.pedal_threshold = 0;
+  state.pedalThreshold = 0;
   extBtnForceMode = tcForceMode = hazardForceMode = false;
   extButtonForceModeFlag = tcForceModeFlag = hazardForceModeFlag = false;
   tcForceModeValue = hazardForceModeValue = extBtnForceModeValue = 2;
   forceModesPriority = 0;
   disengageUnderSpeed = 0;
   disengageAboveSpeed = 0;
-  received_pedal_value = 50.0f;
-  received_vehicle_speed = 50;
-  received_haldex_engagement = 77; // must never leak into the command
+  receivedPedalValue = 50.0f;
+  receivedVehicleSpeed = 50;
+  receivedHaldexEngagement = 77; // must never leak into the command
   haldexGeneration = 50;
   steeringScaleEnabled = false;
   haldexLearnTableValid = false;
   haldexLearnActive = false;
-  lock_target = 0.0f;
+  lockTarget = 0.0f;
 }
 
 void setUp(void) { reset(); }
@@ -36,31 +36,52 @@ void tearDown(void) {}
 
 void test_pct_rate_maps_to_ms(void)
 {
-  TEST_ASSERT_EQUAL_UINT16(200, lock_ramp_ms_from_pct_rate(500));   // fastest the BLE contract allows
-  TEST_ASSERT_EQUAL_UINT16(1000, lock_ramp_ms_from_pct_rate(100));
-  TEST_ASSERT_EQUAL_UINT16(833, lock_ramp_ms_from_pct_rate(120));   // the v9 default
-  TEST_ASSERT_EQUAL_UINT16(20000, lock_ramp_ms_from_pct_rate(5));   // slowest
+  TEST_ASSERT_EQUAL_UINT16(1000, lockRampMsFromPctRate(100));
+  TEST_ASSERT_EQUAL_UINT16(833, lockRampMsFromPctRate(120));   // the v9 default
+  TEST_ASSERT_EQUAL_UINT16(200, lockRampMsFromPctRate(499));   // fastest rate that is still a ramp
 }
 
 void test_pct_rate_is_clamped_to_the_ble_range(void)
 {
-  TEST_ASSERT_EQUAL_UINT16_MESSAGE(20000, lock_ramp_ms_from_pct_rate(0), "0 clamps to 5 %/s, never divides by zero");
-  TEST_ASSERT_EQUAL_UINT16_MESSAGE(200, lock_ramp_ms_from_pct_rate(60000), "huge rate clamps to 500 %/s");
+  TEST_ASSERT_EQUAL_UINT16_MESSAGE(1000, lockRampMsFromPctRate(0), "0 lands on the 1 s ceiling, never divides by zero");
+  TEST_ASSERT_EQUAL_UINT16_MESSAGE(0, lockRampMsFromPctRate(60000), "huge rate is instant");
+}
+
+// R1-04 / R3-03 / R4-05: upstream's %/s key (web, BLE, backup import) can not
+// set a release slower than the 1000 ms ceiling of the ms key and the NVS
+// migration.
+void test_pct_rate_caps_ramp_at_1000_ms(void)
+{
+  TEST_ASSERT_EQUAL_UINT16(1000, lockRampMsFromPctRate(5));    // upstream's slowest, was 20000 ms
+  TEST_ASSERT_EQUAL_UINT16(1000, lockRampMsFromPctRate(99));
+  TEST_ASSERT_EQUAL_UINT16(lockRampMsFromRate(5.0f), lockRampMsFromPctRate(5)); // same as the NVS migration
+  for (uint16_t rate = 0; rate <= 600; rate++)
+    TEST_ASSERT_TRUE_MESSAGE(lockRampMsFromPctRate(rate) <= 1000, "no rate gives more than 1000 ms");
+}
+
+// An instant release (0 ms) reads back as 500 %/s; writing that back keeps it
+// instant instead of turning it into a 200 ms ramp.
+void test_instant_release_survives_rate_round_trip(void)
+{
+  TEST_ASSERT_EQUAL_UINT16(500, lockPctRateFromRampMs(0));
+  TEST_ASSERT_EQUAL_UINT16(0, lockRampMsFromPctRate(lockPctRateFromRampMs(0)));
+  TEST_ASSERT_EQUAL_UINT16(0, lockRampMsFromPctRate(500));
+  TEST_ASSERT_EQUAL_UINT16(1000, lockRampMsFromPctRate(lockPctRateFromRampMs(1000)));
 }
 
 void test_ramp_ms_reports_back_as_rate(void)
 {
-  TEST_ASSERT_EQUAL_UINT16(500, lock_pct_rate_from_ramp_ms(0));     // instant reads as the ceiling
-  TEST_ASSERT_EQUAL_UINT16(100, lock_pct_rate_from_ramp_ms(1000));
-  TEST_ASSERT_EQUAL_UINT16(500, lock_pct_rate_from_ramp_ms(200));
-  TEST_ASSERT_EQUAL_UINT16(5, lock_pct_rate_from_ramp_ms(60000));   // clamps, never 0 %/s
+  TEST_ASSERT_EQUAL_UINT16(500, lockPctRateFromRampMs(0));     // instant reads as the ceiling
+  TEST_ASSERT_EQUAL_UINT16(100, lockPctRateFromRampMs(1000));
+  TEST_ASSERT_EQUAL_UINT16(500, lockPctRateFromRampMs(200));
+  TEST_ASSERT_EQUAL_UINT16(5, lockPctRateFromRampMs(60000));   // clamps, never 0 %/s
 }
 
 void test_rate_round_trips_within_a_percent(void)
 {
-  for (uint16_t rate = 5; rate <= 500; rate += 7)
+  for (uint16_t rate = 100; rate <= 500; rate += 7) // below 100 lands on the 1000 ms ceiling (100 %/s)
   {
-    const uint16_t back = lock_pct_rate_from_ramp_ms(lock_ramp_ms_from_pct_rate(rate));
+    const uint16_t back = lockPctRateFromRampMs(lockRampMsFromPctRate(rate));
     const int d = (int)back - (int)rate;
     TEST_ASSERT_TRUE_MESSAGE(d >= -2 && d <= 2, "rate -> ms -> rate stays within rounding");
   }
@@ -68,9 +89,9 @@ void test_rate_round_trips_within_a_percent(void)
 
 void test_slow_release_ramp_slews_by_ms(void)
 {
-  // A 5 %/s release (20 s) falls 0.5 %% in 100 ms, never snaps open.
-  const float next = lock_rate_limit_step(100.0f, 0.0f, 0, lock_ramp_ms_from_pct_rate(5), 0.1f);
-  TEST_ASSERT_FLOAT_WITHIN(0.01f, 99.5f, next);
+  // A 5 %/s release lands on the 1000 ms ceiling: falls 10 % in 100 ms, never snaps open.
+  const float next = lockRateLimitStep(100.0f, 0.0f, 0, lockRampMsFromPctRate(5), 0.1f);
+  TEST_ASSERT_FLOAT_WITHIN(0.01f, 90.0f, next);
 }
 
 // --- speed window applies to every lock path (upstream v9 behaviour) ---------
@@ -80,18 +101,18 @@ void test_slow_release_ramp_slews_by_ms(void)
 void test_window_gates_passive_mode(void)
 {
   disengageUnderSpeed = 30;
-  received_vehicle_speed = 10;
-  TEST_ASSERT_EQUAL_FLOAT(0.0f, get_lock_target_adjustment());
-  received_vehicle_speed = 40;
-  TEST_ASSERT_TRUE(get_lock_target_adjustment() > 0.0f);
+  receivedVehicleSpeed = 10;
+  TEST_ASSERT_EQUAL_FLOAT(0.0f, getLockTargetAdjustment());
+  receivedVehicleSpeed = 40;
+  TEST_ASSERT_TRUE(getLockTargetAdjustment() > 0.0f);
 }
 
 void test_window_gates_expert_mode(void)
 {
   state.mode = MODE_EXPERT;
   disengageAboveSpeed = 100;
-  received_vehicle_speed = 150;
-  TEST_ASSERT_EQUAL_FLOAT(0.0f, get_lock_target_adjustment());
+  receivedVehicleSpeed = 150;
+  TEST_ASSERT_EQUAL_FLOAT(0.0f, getLockTargetAdjustment());
 }
 
 void test_window_gates_forced_mode(void)
@@ -100,8 +121,8 @@ void test_window_gates_forced_mode(void)
   tcForceModeFlag = true;
   tcForceModeValue = MODE_5050;
   disengageUnderSpeed = 30;
-  received_vehicle_speed = 5;
-  TEST_ASSERT_EQUAL_FLOAT(0.0f, get_lock_target_adjustment());
+  receivedVehicleSpeed = 5;
+  TEST_ASSERT_EQUAL_FLOAT(0.0f, getLockTargetAdjustment());
 }
 
 // --- Stock never mirrors engagement back as a command ------------------------
@@ -109,9 +130,9 @@ void test_window_gates_forced_mode(void)
 void test_stock_command_is_zero_not_mirrored_engagement(void)
 {
   state.mode = MODE_STOCK;
-  received_haldex_engagement = 77;
-  TEST_ASSERT_EQUAL_FLOAT_MESSAGE(0.0f, get_lock_target_adjustment(), "Stock as a command is zero forced lock");
-  TEST_ASSERT_EQUAL_INT_MESSAGE(-1, get_forced_mode_value(), "no trigger -> no forced mode");
+  receivedHaldexEngagement = 77;
+  TEST_ASSERT_EQUAL_FLOAT_MESSAGE(0.0f, getLockTargetAdjustment(), "Stock as a command is zero forced lock");
+  TEST_ASSERT_EQUAL_INT_MESSAGE(-1, getForcedModeValue(), "no trigger -> no forced mode");
 }
 
 void test_forced_stock_wins_over_base_mode(void)
@@ -122,17 +143,17 @@ void test_forced_stock_wins_over_base_mode(void)
   extBtnForceMode = true;
   extButtonForceModeFlag = true;
   extBtnForceModeValue = MODE_STOCK;
-  TEST_ASSERT_EQUAL_INT(0, get_forced_mode_value());
+  TEST_ASSERT_EQUAL_INT(0, getForcedModeValue());
 }
 
 void test_forced_mode_needs_both_feature_and_flag(void)
 {
   tcForceMode = false; // feature off
   tcForceModeFlag = true; // stray flag
-  TEST_ASSERT_EQUAL_INT(-1, get_forced_mode_value());
+  TEST_ASSERT_EQUAL_INT(-1, getForcedModeValue());
   tcForceMode = true;
   tcForceModeFlag = false; // feature on, flag clear
-  TEST_ASSERT_EQUAL_INT(-1, get_forced_mode_value());
+  TEST_ASSERT_EQUAL_INT(-1, getForcedModeValue());
 }
 
 int main(int, char **)
@@ -141,6 +162,8 @@ int main(int, char **)
   RUN_TEST(test_pct_rate_maps_to_ms);
   RUN_TEST(test_pct_rate_is_clamped_to_the_ble_range);
   RUN_TEST(test_ramp_ms_reports_back_as_rate);
+  RUN_TEST(test_pct_rate_caps_ramp_at_1000_ms);
+  RUN_TEST(test_instant_release_survives_rate_round_trip);
   RUN_TEST(test_rate_round_trips_within_a_percent);
   RUN_TEST(test_slow_release_ramp_slews_by_ms);
   RUN_TEST(test_window_gates_passive_mode);

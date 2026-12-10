@@ -7,12 +7,14 @@
 // Analyzer mode: pure CAN pass-through plus a TCP interface for external tools.
 // - GVRET binary protocol for SavvyCAN
 // - SLCAN (Lawicel) text protocol for CANHacker
-// All Haldex control logic is bypassed elsewhere when analyzerMode == true.
+// 2026-12-08: the controller keeps running while logging - the log shows what the
+// Haldex really got (our frames are queued as bus 1 in standaloneTx()).
 
 // ### Analyzer mode (inline CAN bridge + SavvyCAN)
-// Adds a lightweight analyzer mode that turns the controller into a passive CAN bridge and exposes a TCP analyzer interface.
+// Adds a TCP analyzer interface (SavvyCAN / CANHacker) next to the normal bridge.
 
-// - Analyzer mode disables OpenHaldex control logic (no injected control frames).
+// - Since 2026-12-08 the control logic keeps running while logging; pick Stock or
+//   Controller Disabled for a passive capture.
 // - The bridge remains active, so the Haldex ECU still sits on the chassis bus.
 // - Works with SavvyCAN using GVRET over TCP (port 23).
 // - Optional Lawicel/SLCAN is supported for tools like CANHacker (limited to a single bus).
@@ -26,7 +28,7 @@
 // 1. Keep the OpenHaldex Wi-Fi AP connected.
 // 2. In SavvyCAN: **Add New Device Connection** -> **Network Connection (GVRET)**.
 // 3. IP address: `192.168.1.1` (port 23 is implicit in SavvyCAN's GVRET UI).
-// 4. Set CAN speed to `500000`.
+// 4. Set CAN speed to `500000` (`250000` with Volvo P2 Gen2 selected).
 
 // ### Notes
 // - Analyzer mode is intended for inline sniffing; it does not generate any control frames.
@@ -39,7 +41,8 @@
 
 namespace {
 static const uint16_t kAnalyzerPort = 23;
-static const uint32_t kAnalyzerPollDelayMs = 1;
+static const uint32_t kAnalyzerPollDelayMs = 1;   // while an analyzer output is on
+static const uint32_t kAnalyzerIdleDelayMs = 100; // both off: check 10x a second, not 1000x (the task outranks the CAN tasks)
 static const size_t kAnalyzerQueueDepth = 8;
 
 struct AnalyzerFrame {
@@ -54,14 +57,21 @@ static WiFiClient analyzerClient;
 static uint8_t analyzerActiveProtocol = ANALYZER_PROTOCOL_GVRET;
 static bool analyzerServerStarted = false;
 
-// Allow a little more time after TCP connect so control replies aren't dropped.
 // SAFETY-CRITICAL: host->device CAN injection is refused unless the AP has a
 // password and the client came in on our own AP (not through the home network).
 // Evaluated once per client connection, never per frame. Passive sniffing and
-// streaming are never gated by this.
-static bool analyzerClientInjectionAllowed = false;
+// streaming are never gated by this. One decision per session: the WiFi client
+// keeps the one made when it connected, the serial session has its own, so a
+// serial session in between can never widen a WiFi client's permission.
+static bool analyzerClientInjectionAllowed = false; // the WiFi client, decided at accept()
+static bool analyzerSerialInjectionAllowed = false; // the serial GVRET session, decided at its start
+static bool analyzerSessionSerial = false;          // which session the task is serving right now
+static bool analyzerInjectionAllowedNow() {
+  return analyzerSessionSerial ? analyzerSerialInjectionAllowed : analyzerClientInjectionAllowed;
+}
 static uint32_t analyzerInjectionRefused = 0;
 
+// Allow a little more time after TCP connect so control replies aren't dropped.
 static const uint32_t kGvretControlWriteTimeoutMs = 250;
 
 // -------------------------------
@@ -144,8 +154,9 @@ static void gvretSendNumBuses() {
 
 static void gvretSendBusInfo() {
   // Minimal bus info response (10 bytes payload) for SavvyCAN compatibility.
-  // Speeds are expressed in kbit (500 = 0x01F4).
-  const uint16_t speedKbit = 500;
+  // Speeds are expressed in kbit (500 = 0x01F4). Report the speed the buses are
+  // really running at: 250 on Volvo P2 Gen2, otherwise 500.
+  const uint16_t speedKbit = canBusSpeedKbps;
   const uint8_t payload[] = {
     0xF1, 0x06,
     0x01, 0x00,  // can0 enabled, not listen-only
@@ -204,13 +215,16 @@ static void gvretSendFrame(const AnalyzerFrame &entry) {
   payload[7] = (uint8_t)((id >> 8) & 0xFF);
   payload[8] = (uint8_t)((id >> 16) & 0xFF);
   payload[9] = (uint8_t)((id >> 24) & 0xFF);
-  payload[10] = (uint8_t)(((entry.bus & 0x0F) << 4) | (entry.frame.data_length_code & 0x0F));
+  // A frame can arrive with DLC 9-15 (not valid on classic CAN, but the driver
+  // passes it): only 8 data bytes exist, so never send or read more (V11.00.8).
+  const uint8_t dlc = (entry.frame.data_length_code > 8) ? 8 : entry.frame.data_length_code;
+  payload[10] = (uint8_t)(((entry.bus & 0x0F) << 4) | dlc);
 
-  for (uint8_t i = 0; i < entry.frame.data_length_code && i < 8; ++i) {
+  for (uint8_t i = 0; i < dlc; ++i) {
     payload[11 + i] = entry.frame.data[i];
   }
 
-  gvretWriteNonBlocking(payload, 11 + entry.frame.data_length_code);
+  gvretWriteNonBlocking(payload, 11 + dlc);
 }
 
 static void gvretTransmitFrameFromHost() {
@@ -221,7 +235,7 @@ static void gvretTransmitFrameFromHost() {
   // Fail-closed injection gate: refuse host->device CAN unless this session was
   // permitted at connect time. Count the dropped frame so it is visible;
   // passive streaming continues regardless.
-  if (!analyzerClientInjectionAllowed) {
+  if (!analyzerInjectionAllowedNow()) {
     analyzerInjectionRefused++;
     if ((analyzerInjectionRefused % 100) == 0) {
       DEBUG("[Analyzer] Injection refused: %lu", analyzerInjectionRefused);
@@ -248,9 +262,9 @@ static void gvretTransmitFrameFromHost() {
   }
 
   if (bus == 0) {
-    twai_transmit_v2(twai_bus_0, &msg, (5 / portTICK_PERIOD_MS));
+    twai_transmit_v2(twaiBus0, &msg, (5 / portTICK_PERIOD_MS));
   } else if (bus == 1) {
-    twai_transmit_v2(twai_bus_1, &msg, (5 / portTICK_PERIOD_MS));
+    twai_transmit_v2(twaiBus1, &msg, (5 / portTICK_PERIOD_MS));
   }
 }
 
@@ -472,7 +486,7 @@ static void slcanHandleLine() {
 
   // Fail-closed injection gate (see above). Still ACK so the host tool completes
   // its line handshake; the frame is dropped and counted.
-  if (!analyzerClientInjectionAllowed) {
+  if (!analyzerInjectionAllowedNow()) {
     analyzerInjectionRefused++;
     if ((analyzerInjectionRefused % 100) == 0) {
       DEBUG("[Analyzer] Injection refused: %lu", analyzerInjectionRefused);
@@ -481,7 +495,7 @@ static void slcanHandleLine() {
     return;
   }
 
-  twai_transmit_v2(twai_bus_0, &msg, (5 / portTICK_PERIOD_MS));
+  twai_transmit_v2(twaiBus0, &msg, (5 / portTICK_PERIOD_MS));
   slcanSendAck();
 }
 
@@ -506,16 +520,19 @@ static void slcanSendFrame(const AnalyzerFrame &entry) {
     return;
   }
 
-  char buffer[40];
+  char buffer[40]; // "T" + 8 id + 1 dlc + 16 data + CR + NUL = 28 at most
   char *ptr = buffer;
+  // DLC 9-15 can arrive from the driver; there are only 8 data bytes (V11.00.8:
+  // 15 overran this buffer and read past the frame)
+  const uint8_t dlc = (entry.frame.data_length_code > 8) ? 8 : entry.frame.data_length_code;
 
   if (entry.frame.extd) {
-    ptr += sprintf(ptr, "T%08X%1X", entry.frame.identifier, entry.frame.data_length_code & 0xF);
+    ptr += sprintf(ptr, "T%08X%1X", entry.frame.identifier, dlc);
   } else {
-    ptr += sprintf(ptr, "t%03X%1X", entry.frame.identifier, entry.frame.data_length_code & 0xF);
+    ptr += sprintf(ptr, "t%03X%1X", entry.frame.identifier, dlc);
   }
 
-  for (uint8_t i = 0; i < entry.frame.data_length_code; ++i) {
+  for (uint8_t i = 0; i < dlc; ++i) {
     ptr += sprintf(ptr, "%02X", entry.frame.data[i]);
   }
 
@@ -544,6 +561,7 @@ static void analyzerCloseClient() {
   if (analyzerClient) {
     analyzerClient.stop();
   }
+  analyzerClientInjectionAllowed = false; // fail closed: the next client is evaluated at accept()
   resetAnalyzerClientState();
 }
 
@@ -560,11 +578,12 @@ static void analyzerTask(void *arg) {
       analyzerCloseClient();
       analyzerServerStarted = false;
       analyzerClientInjectionAllowed = false; // fail closed until a session re-evaluates the gate
+      analyzerSerialInjectionAllowed = false;
       if (serialStarted) {
         serialStarted = false;
         resetGvretParser();
       }
-      vTaskDelay(kAnalyzerPollDelayMs / portTICK_PERIOD_MS);
+      vTaskDelay(kAnalyzerIdleDelayMs / portTICK_PERIOD_MS);
       continue;
     }
 
@@ -575,17 +594,18 @@ static void analyzerTask(void *arg) {
 
     // --- Serial GVRET mode (SavvyCAN over USB/Serial at 1 Mbaud) ---
     if (analyzerSerial) {
+      analyzerSessionSerial = true;
       if (!serialStarted) {
         Serial.begin(1000000);
         Serial.setTxTimeoutMs(10);
         serialStarted = true;
         resetGvretParser();
         // Serial is a wired session on the unit itself: no network client, so only
-        // the protected-AP condition applies. Evaluated afresh so a flag left by an
-        // earlier WiFi client can not carry over.
-        analyzerClientInjectionAllowed = analyzerInjectionPermitted(false, 0);
+        // the protected-AP condition applies. Kept in its own flag: a WiFi client
+        // still connected keeps the decision made when it connected.
+        analyzerSerialInjectionAllowed = analyzerInjectionPermitted(false, 0);
         DEBUG("[Analyzer] Serial GVRET started at 1 Mbaud (injection %s)",
-              analyzerClientInjectionAllowed ? "permitted" : "refused");
+              analyzerSerialInjectionAllowed ? "permitted" : "refused");
       }
       // Always GVRET for serial
       while (Serial.available()) {
@@ -603,6 +623,8 @@ static void analyzerTask(void *arg) {
 
     // --- WiFi GVRET / SLCAN mode ---
     serialStarted = false;
+    analyzerSessionSerial = false;
+    analyzerSerialInjectionAllowed = false; // the serial session is over
 
     if (analyzerActiveProtocol != analyzerProtocol) {
       analyzerActiveProtocol = analyzerProtocol;
@@ -680,10 +702,10 @@ void setAnalyzerMode(bool enable) {
   analyzerMode = enable;
   if (analyzerMode) {
     analyzerSerial = false; // mutually exclusive with Serial mode
-    // Analyzer mode should not transmit control frames; force controller off.
-    if (!disableController) {
-      disableController = true;
-    }
+    // 2026-12-08: logging no longer switches the controller off. It used to force
+    // disableController (saved, and never cleared again), so every log of a mode
+    // was really Stock passthrough (Volvo P1 logs of 2026-11-29). For a passive
+    // capture pick Stock or Controller Disabled yourself.
   }
   if (!analyzerMode && analyzerQueue) {
     xQueueReset(analyzerQueue);
@@ -694,10 +716,7 @@ void setAnalyzerSerialMode(bool enable) {
   analyzerSerial = enable;
   if (analyzerSerial) {
     analyzerMode = false; // mutually exclusive with WiFi mode
-    // Serial analyzer also bypasses control frames.
-    if (!disableController) {
-      disableController = true;
-    }
+    // The controller keeps running while logging (see setAnalyzerMode).
   }
   if (!analyzerSerial && analyzerQueue) {
     xQueueReset(analyzerQueue);
