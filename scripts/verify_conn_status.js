@@ -59,6 +59,7 @@ const documentStub = {
 // Controllable fetch: tests set ctx._fetchImpl before each refreshStatus() call.
 const ctx = {
   document: documentStub,
+  navigator: {}, // app.js checks for a service worker at load (navigator.serviceWorker)
   window: {},
   console,
   setTimeout,
@@ -93,11 +94,11 @@ async function poll() { await ctx.refreshStatus(); }
   // threshold, then flips to Offline.
   fail();
   await poll();
-  check(badge.textContent === "Reconnecting…" && badge._classes.has("stale"),
+  check(badge.textContent === "Reconnecting..." && badge._classes.has("stale"),
     `first missed poll -> Reconnecting (got "${badge.textContent}")`);
 
   await poll();
-  check(badge.textContent === "Reconnecting…",
+  check(badge.textContent === "Reconnecting...",
     `second missed poll -> still Reconnecting (got "${badge.textContent}")`);
 
   await poll();
@@ -114,7 +115,7 @@ async function poll() { await ctx.refreshStatus(); }
   // jumping straight back to Offline.
   fail();
   await poll();
-  check(badge.textContent === "Reconnecting…",
+  check(badge.textContent === "Reconnecting...",
     `single miss after recovery -> Reconnecting, not Offline (counter reset) (got "${badge.textContent}")`);
 
   console.log(failures === 0 ? "\nALL CONNECTION-STATUS CHECKS PASSED" : `\n${failures} CHECK(S) FAILED`);

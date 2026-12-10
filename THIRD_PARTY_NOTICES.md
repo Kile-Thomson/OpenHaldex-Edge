@@ -82,16 +82,33 @@ SOFTWARE.
 
 ---
 
+## 2a. MQB-FPA (jilleb) - reference only
+
+- **Upstream:** jilleb / MQB-FPA - https://github.com/jilleb/MQB-FPA (GPL-3.0)
+- **Relationship:** reference only. The meaning of the MQB drive profile numbers
+  (1 Comfort, 2 Normal, 3 Sport, 4 Offroad, 5 Eco, 6 Race, 7 Individual ...) and the
+  per-system drive mode numbers used by the Drive Mode Select feature (upstream
+  V10.00.1) were taken from this project's published research into the gateway's
+  drive profile (FPA) data. No MQB-FPA code or templates are included in
+  OpenHaldex-C6 or in Edge; the decoding (now in `src/OpenHaldexC6_CHS.cpp`) and
+  `data/app.js` was written from scratch against the MQB K-matrix. Credited in the
+  README Acknowledgements.
+
+---
+
 ## 3. Forbes Automotive original work
 
 Portions original to Forbes Automotive are the base Edge builds on. They include
-the Gen2 / Gen4 / Gen5 reverse engineering and implementation, the live-data
-readout, the low-power sleep system, Long Learn and the other Forbes-authored code,
-and the hardware design files (Gerbers, schematics, PCB layouts and enclosure
-files). Pull requests merged upstream keep their authors' credit: louij2 (Home WiFi
-bridge mode, Backup & Restore, Bench Mode, OTA release channels) and danati
-(Bluetooth LE for the DashCAN app). All of it is distributed under the **MIT
-License**; see [`LICENSE.md`](LICENSE.md).
+the Gen2 / Gen4 / Gen5 reverse engineering and implementation, the Volvo, SAAB,
+Ford Kuga and Land Rover generations, the V11 lock path and fault code readers,
+the live-data readout, the low-power sleep system, Long Learn and the other
+Forbes-authored code, the installation manual in `docs/`, and the hardware design
+files (Gerbers, schematics, PCB layouts and enclosure files). Pull requests merged
+upstream keep their authors' credit: louij2 (Home WiFi bridge mode, Backup &
+Restore, Bench Mode, OTA release channels; and as Luca C, the lock gate reasons,
+the 0x6B0 broadcast and OTA fixes, the gzipped web UI and `tools/can_capture.py`)
+and danati (Bluetooth LE for the DashCAN app). All of it is distributed under the
+**MIT License**; see [`LICENSE.md`](LICENSE.md).
 
 Edge is a personal project. It is not affiliated with or endorsed by Forbes
 Automotive. For assembled hardware, official firmware and support, see the upstream
@@ -103,7 +120,8 @@ project and [forbes-automotive.com](https://forbes-automotive.com/).
 
 Edge's own code, web UI, tests and tooling are contributed under the same MIT
 terms as upstream, copyright Kile Thomson. Two Edge changes were adopted upstream
-with credit: the per-corner slip geometry and the ESP_14 Launch PWM floor.
+with credit: the per-corner slip geometry and the ESP_14 Launch PWM floor. Upstream
+V11.00.0 stopped using the floor, and Edge v11.01.0 removes the setting.
 
 ---
 
@@ -114,6 +132,7 @@ with credit: the per-corner slip geometry and the ESP_14 Launch PWM floor.
   and licence notices.
 - **Upstream lineage:** the ABangingDonk (Gen1) and meatro/OpenHaldex-S3 (analyzer /
   GVRET / SavvyCAN tooling) portions keep their original licence position; the MIT
-  notice for the S3-derived portions is preserved above as MIT requires.
+  notice for the S3-derived portions is preserved above as MIT requires. MQB-FPA is
+  a reference only and no part of it is included.
 - **No warranty.** See the disclaimer in [`README.md`](README.md) and the warranty
   terms in [`LICENSE.md`](LICENSE.md).

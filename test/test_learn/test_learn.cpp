@@ -1,11 +1,11 @@
 // Characterization + regression tests for the Haldex learn-table sample reducer.
 //
-// Pins learn_reduce_samples() (src/OpenHaldexC6_Calculations.cpp), the pure seam
+// Pins learnReduceSamples() (src/OpenHaldexC6_Calculations.cpp), the pure seam
 // the learn task (OpenHaldexC6_tasks.cpp) uses to fold each CF settle window into
 // one recorded engagement. The bug it fixes, observed on a live MQB (Gen5) car:
 // near lock-up the Haldex ECU's own PWM loop briefly overshoots to full duty, so
 // a single feedback frame decodes to a clean 100. The old loop wrote that raw
-// spike straight into haldexLearnTable[cf]; lookup_learn_correction_factor then
+// spike straight into haldexLearnTable[cf]; lookupLearnCorrectionFactor then
 // collapses every higher target onto that CF, corrupting the calibration.
 //
 // These tests feed spiked / dropout sample windows and assert (a) the reducer
@@ -16,9 +16,9 @@
 
 #include <OpenHaldexC6_Calculations.h>
 
-extern uint8_t learn_reduce_samples(const uint8_t *samples, uint8_t n, uint8_t prev_recorded);
-extern uint8_t lookup_learn_correction_factor(const uint8_t *table, uint8_t target);
-extern bool learn_speed_ok(uint16_t speed_kmh);
+extern uint8_t learnReduceSamples(const uint8_t *samples, uint8_t n, uint8_t prevRecorded);
+extern uint8_t lookupLearnCorrectionFactor(const uint8_t *table, uint8_t target);
+extern bool learnSpeedOk(uint16_t speedKmh);
 extern void startHaldexLearn();
 
 void setUp(void) {}
@@ -30,13 +30,13 @@ void test_single_spike_rejected(void)
 {
   // One 100 frame in an otherwise-40 window -> median 40, not the spike.
   const uint8_t s[8] = {40, 40, 40, 100, 40, 40, 40, 40};
-  TEST_ASSERT_EQUAL_UINT8_MESSAGE(40, learn_reduce_samples(s, 8, 40), "lone spike must not survive");
+  TEST_ASSERT_EQUAL_UINT8_MESSAGE(40, learnReduceSamples(s, 8, 40), "lone spike must not survive");
 }
 
 void test_two_spikes_rejected(void)
 {
   const uint8_t s[8] = {62, 100, 62, 62, 100, 62, 62, 62};
-  TEST_ASSERT_EQUAL_UINT8_MESSAGE(62, learn_reduce_samples(s, 8, 60), "two spikes still rejected");
+  TEST_ASSERT_EQUAL_UINT8_MESSAGE(62, learnReduceSamples(s, 8, 60), "two spikes still rejected");
 }
 
 void test_even_split_takes_lower_median(void)
@@ -44,14 +44,14 @@ void test_even_split_takes_lower_median(void)
   // Clean 4/4 split: lower median rejects the spike cluster (only a strict
   // majority of high frames - i.e. sustained, real engagement - should win).
   const uint8_t s[8] = {50, 50, 50, 50, 100, 100, 100, 100};
-  TEST_ASSERT_EQUAL_UINT8_MESSAGE(50, learn_reduce_samples(s, 8, 40), "even split -> lower median");
+  TEST_ASSERT_EQUAL_UINT8_MESSAGE(50, learnReduceSamples(s, 8, 40), "even split -> lower median");
 }
 
 void test_sustained_high_is_accepted(void)
 {
   // A real majority-high window IS the engagement - do not reject it.
   const uint8_t s[8] = {40, 100, 100, 100, 100, 100, 100, 40};
-  TEST_ASSERT_EQUAL_UINT8_MESSAGE(100, learn_reduce_samples(s, 8, 40), "sustained high accepted");
+  TEST_ASSERT_EQUAL_UINT8_MESSAGE(100, learnReduceSamples(s, 8, 40), "sustained high accepted");
 }
 
 // --- dropout glaze via the monotonic clamp ---------------------------------
@@ -60,21 +60,21 @@ void test_all_zero_window_holds_previous(void)
 {
   // Whole window dropped to 0 -> hold the last good reading, never record a dip.
   const uint8_t s[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-  TEST_ASSERT_EQUAL_UINT8_MESSAGE(55, learn_reduce_samples(s, 8, 55), "all-zero window glazes to prev");
+  TEST_ASSERT_EQUAL_UINT8_MESSAGE(55, learnReduceSamples(s, 8, 55), "all-zero window glazes to prev");
 }
 
 void test_partial_dropout_median_survives(void)
 {
   // A couple of 0 dropouts amid valid frames -> median is still the valid value.
   const uint8_t s[8] = {48, 0, 48, 48, 0, 48, 48, 48};
-  TEST_ASSERT_EQUAL_UINT8_MESSAGE(48, learn_reduce_samples(s, 8, 40), "partial dropout rejected");
+  TEST_ASSERT_EQUAL_UINT8_MESSAGE(48, learnReduceSamples(s, 8, 40), "partial dropout rejected");
 }
 
 void test_cf0_zero_baseline_recorded(void)
 {
   // At CF 0 with no prior (prev 0) a genuine 0 baseline is recorded as 0.
   const uint8_t s[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-  TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, learn_reduce_samples(s, 8, 0), "cf0 zero baseline");
+  TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, learnReduceSamples(s, 8, 0), "cf0 zero baseline");
 }
 
 // --- monotonic non-decreasing clamp ----------------------------------------
@@ -84,13 +84,13 @@ void test_dip_below_previous_clamped_up(void)
   // Median 55 but previous CF already recorded 60 -> clamp to 60 (engagement
   // cannot fall as CF rises).
   const uint8_t s[8] = {55, 55, 55, 55, 55, 55, 55, 55};
-  TEST_ASSERT_EQUAL_UINT8_MESSAGE(60, learn_reduce_samples(s, 8, 60), "monotonic clamp up");
+  TEST_ASSERT_EQUAL_UINT8_MESSAGE(60, learnReduceSamples(s, 8, 60), "monotonic clamp up");
 }
 
 void test_normal_rise_passes_through(void)
 {
   const uint8_t s[8] = {62, 62, 62, 62, 62, 62, 62, 62};
-  TEST_ASSERT_EQUAL_UINT8_MESSAGE(62, learn_reduce_samples(s, 8, 40), "normal rise recorded");
+  TEST_ASSERT_EQUAL_UINT8_MESSAGE(62, learnReduceSamples(s, 8, 40), "normal rise recorded");
 }
 
 // --- guards ----------------------------------------------------------------
@@ -98,12 +98,12 @@ void test_normal_rise_passes_through(void)
 void test_zero_count_returns_prev(void)
 {
   const uint8_t s[1] = {77};
-  TEST_ASSERT_EQUAL_UINT8_MESSAGE(33, learn_reduce_samples(s, 0, 33), "n=0 holds prev");
+  TEST_ASSERT_EQUAL_UINT8_MESSAGE(33, learnReduceSamples(s, 0, 33), "n=0 holds prev");
 }
 
 void test_null_samples_returns_prev(void)
 {
-  TEST_ASSERT_EQUAL_UINT8_MESSAGE(21, learn_reduce_samples(nullptr, 8, 21), "null holds prev");
+  TEST_ASSERT_EQUAL_UINT8_MESSAGE(21, learnReduceSamples(nullptr, 8, 21), "null holds prev");
 }
 
 // --- end-to-end: a spike must not collapse the downstream lookup -----------
@@ -128,7 +128,7 @@ void test_spike_does_not_collapse_lookup(void)
     {
       window[3] = 100; // one overshoot frame in this settle window
     }
-    prev = learn_reduce_samples(window, 8, prev);
+    prev = learnReduceSamples(window, 8, prev);
     table[cf] = prev;
   }
 
@@ -136,7 +136,7 @@ void test_spike_does_not_collapse_lookup(void)
   TEST_ASSERT_EQUAL_UINT8_MESSAGE(62, table[62], "spiked window still records true engagement");
 
   // A target of 90 must resolve near CF 90, NOT collapse down to CF 62.
-  uint8_t cf90 = lookup_learn_correction_factor(table, 90);
+  uint8_t cf90 = lookupLearnCorrectionFactor(table, 90);
   TEST_ASSERT_UINT8_WITHIN_MESSAGE(2, 90, cf90, "target 90 must not collapse onto the spike CF");
 }
 
@@ -152,7 +152,7 @@ void test_old_behaviour_would_have_collapsed(void)
   table[62] = 100; // raw overshoot written verbatim, as the old loop did
   // Old lookup returns the smallest CF whose engagement >= target, so 90 lands
   // on 62 - the collapse this fix prevents.
-  TEST_ASSERT_EQUAL_UINT8_MESSAGE(62, lookup_learn_correction_factor(table, 90),
+  TEST_ASSERT_EQUAL_UINT8_MESSAGE(62, lookupLearnCorrectionFactor(table, 90),
                                   "raw-spike table collapses (documents the bug)");
 }
 
@@ -160,7 +160,7 @@ void test_old_behaviour_would_have_collapsed(void)
 // Regression for the stuck-at-100% field bug: when more lock is requested than
 // the sweep ever measured, the lookup must clamp to the CF of the highest
 // learned engagement (argmax), NOT a hardcoded 100. Returning 100 makes
-// get_lock_target_adjusted_value compute value * 100 / 100 = the full frame
+// getLockTargetAdjustedValue compute value * 100 / 100 = the full frame
 // value (full bpkCeilingNm) for a target the car never learned.
 
 void test_in_range_target_still_resolves_normally(void)
@@ -173,7 +173,7 @@ void test_in_range_target_still_resolves_normally(void)
   {
     table[i] = (i / 4 < 25) ? (uint8_t)(i / 4) : (uint8_t)25; // rises to 25, then flat
   }
-  TEST_ASSERT_EQUAL_UINT8_MESSAGE(80, lookup_learn_correction_factor(table, 20),
+  TEST_ASSERT_EQUAL_UINT8_MESSAGE(80, lookupLearnCorrectionFactor(table, 20),
                                   "in-range target resolves to first CF meeting it");
 }
 
@@ -188,10 +188,10 @@ void test_partial_sweep_clamps_to_max_index_not_100(void)
   {
     table[cf] = (uint8_t)(cf * 25 / 30); // 0..25 across CF 0..30
   }
-  TEST_ASSERT_EQUAL_UINT8_MESSAGE(30, lookup_learn_correction_factor(table, 40),
+  TEST_ASSERT_EQUAL_UINT8_MESSAGE(30, lookupLearnCorrectionFactor(table, 40),
                                   "unreachable target clamps to argmax CF, not 100");
   // Sanity: an unreachable target on this table must never return 100.
-  TEST_ASSERT_TRUE_MESSAGE(lookup_learn_correction_factor(table, 90) != 100,
+  TEST_ASSERT_TRUE_MESSAGE(lookupLearnCorrectionFactor(table, 90) != 100,
                            "partial-table over-target must not command full lock");
 }
 
@@ -205,7 +205,7 @@ void test_argmax_prefers_lowest_cf_at_plateau(void)
   {
     table[i] = (i < 60) ? (uint8_t)(i * 50 / 60) : (uint8_t)50;
   }
-  TEST_ASSERT_EQUAL_UINT8_MESSAGE(60, lookup_learn_correction_factor(table, 80),
+  TEST_ASSERT_EQUAL_UINT8_MESSAGE(60, lookupLearnCorrectionFactor(table, 80),
                                   "over-target clamps to first CF at the plateau max");
 }
 
@@ -214,7 +214,7 @@ void test_all_zero_table_yields_zero_not_full_lock(void)
   // Degenerate all-zero table (should be rejected upstream, but defend anyway):
   // no learned engagement -> argmax stays index 0 -> zero lock, never full lock.
   uint8_t table[101] = {0};
-  TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, lookup_learn_correction_factor(table, 50),
+  TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, lookupLearnCorrectionFactor(table, 50),
                                   "all-zero table commands zero, not full lock");
 }
 
@@ -225,21 +225,21 @@ void test_all_zero_table_yields_zero_not_full_lock(void)
 
 void test_learn_speed_ok_boundary(void)
 {
-  TEST_ASSERT_TRUE_MESSAGE(learn_speed_ok(0), "stationary is allowed");
-  TEST_ASSERT_TRUE_MESSAGE(learn_speed_ok(learnMaxSpeed), "exactly the limit is allowed");
-  TEST_ASSERT_FALSE_MESSAGE(learn_speed_ok(learnMaxSpeed + 1), "one km/h over is refused");
-  TEST_ASSERT_FALSE_MESSAGE(learn_speed_ok(120), "a moving car is refused");
+  TEST_ASSERT_TRUE_MESSAGE(learnSpeedOk(0), "stationary is allowed");
+  TEST_ASSERT_TRUE_MESSAGE(learnSpeedOk(learnMaxSpeed), "exactly the limit is allowed");
+  TEST_ASSERT_FALSE_MESSAGE(learnSpeedOk(learnMaxSpeed + 1), "one km/h over is refused");
+  TEST_ASSERT_FALSE_MESSAGE(learnSpeedOk(120), "a moving car is refused");
 }
 
 void test_start_learn_refused_when_moving(void)
 {
   haldexLearnActive = false;
   haldexLearnStep = 0;
-  received_vehicle_speed = 30;
+  receivedVehicleSpeed = 30;
   startHaldexLearn();
   TEST_ASSERT_FALSE_MESSAGE(haldexLearnActive, "no sweep may start in a moving car");
   TEST_ASSERT_EQUAL_UINT8_MESSAGE(103, haldexLearnStep, "refusal reports 103 (moving)");
-  received_vehicle_speed = 0;
+  receivedVehicleSpeed = 0;
 }
 
 void test_start_learn_allowed_when_stationary(void)
@@ -247,7 +247,7 @@ void test_start_learn_allowed_when_stationary(void)
   haldexLearnActive = false;
   longLearnActive = false;
   haldexLearnStep = 7;
-  received_vehicle_speed = 0;
+  receivedVehicleSpeed = 0;
   startHaldexLearn(); // host stub: xTaskCreate succeeds, the task body never runs
   TEST_ASSERT_TRUE_MESSAGE(haldexLearnActive, "a stationary car may learn");
   TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, haldexLearnStep, "progress reset for the new sweep");
@@ -258,23 +258,23 @@ void test_start_learn_ignored_while_running(void)
 {
   haldexLearnActive = true;
   haldexLearnStep = 55;
-  received_vehicle_speed = 0;
+  receivedVehicleSpeed = 0;
   startHaldexLearn();
   TEST_ASSERT_EQUAL_UINT8_MESSAGE(55, haldexLearnStep, "a second start must not reset a running sweep");
   haldexLearnActive = false;
 }
 
-// --- learn_finalize: interrupted sweeps restore the pre-learn calibration ----
+// --- learnFinalize: interrupted sweeps restore the pre-learn calibration ----
 // Regression for the cancel-wipes-calibration bug: startHaldexLearn wipes the
 // table before the sweep, so a cancel (or the speed interlock firing) used to
 // leave no table at all - silently reverting the user to the default CF formula
-// and flipping Motor_11 packing back to V3. learn_finalize is the seam the task
+// and flipping Motor_11 packing back to V3. learnFinalize is the seam the task
 // calls under stateMutex; these tests pin both restore paths and both backup
 // states, plus the completed-sweep validation it also owns.
 
-extern uint8_t learn_finalize(uint8_t *table, bool *valid,
-                              const uint8_t *backup, bool backup_valid,
-                              bool cancelled, bool speed_aborted, uint8_t current_step);
+extern uint8_t learnFinalize(uint8_t *table, bool *valid,
+                              const uint8_t *backup, bool backupValid,
+                              bool cancelled, bool speedAborted, uint8_t currentStep);
 
 void test_cancel_restores_valid_backup(void)
 {
@@ -286,7 +286,7 @@ void test_cancel_restores_valid_backup(void)
   table[0] = 1; table[1] = 2;
   bool valid = false;
 
-  uint8_t step = learn_finalize(table, &valid, backup, true, true, false, 5);
+  uint8_t step = learnFinalize(table, &valid, backup, true, true, false, 5);
 
   TEST_ASSERT_EQUAL_UINT8_MESSAGE(5, step, "plain cancel keeps the current step");
   TEST_ASSERT_TRUE_MESSAGE(valid, "valid backup restores the valid flag");
@@ -302,7 +302,7 @@ void test_cancel_with_no_prior_table_stays_invalid(void)
   table[3] = 40; // partial sweep data that must be discarded
   bool valid = true; // poisoned on purpose; finalize must overwrite it
 
-  learn_finalize(table, &valid, backup, false, true, false, 3);
+  learnFinalize(table, &valid, backup, false, true, false, 3);
 
   TEST_ASSERT_FALSE_MESSAGE(valid, "invalid backup restores invalid");
   TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, table[3], "partial sweep data discarded");
@@ -315,7 +315,7 @@ void test_speed_abort_restores_and_reports_103(void)
   uint8_t table[101] = {0};
   bool valid = false;
 
-  uint8_t step = learn_finalize(table, &valid, backup, true, false, true, 42);
+  uint8_t step = learnFinalize(table, &valid, backup, true, false, true, 42);
 
   TEST_ASSERT_EQUAL_UINT8_MESSAGE(103, step, "speed abort reports step 103");
   TEST_ASSERT_TRUE_MESSAGE(valid, "speed abort restores the valid flag");
@@ -329,7 +329,7 @@ void test_completed_sweep_with_data_is_valid_101(void)
   for (int i = 0; i <= 100; i++) { table[i] = (uint8_t)i; }
   bool valid = false;
 
-  uint8_t step = learn_finalize(table, &valid, backup, false, false, false, 100);
+  uint8_t step = learnFinalize(table, &valid, backup, false, false, false, 100);
 
   TEST_ASSERT_EQUAL_UINT8_MESSAGE(101, step, "completed sweep reports 101");
   TEST_ASSERT_TRUE_MESSAGE(valid, "non-zero table marks valid");
@@ -344,7 +344,7 @@ void test_completed_all_zero_sweep_is_invalid_102(void)
   uint8_t table[101] = {0};
   bool valid = true; // poisoned; finalize must clear it
 
-  uint8_t step = learn_finalize(table, &valid, backup, false, false, false, 100);
+  uint8_t step = learnFinalize(table, &valid, backup, false, false, false, 100);
 
   TEST_ASSERT_EQUAL_UINT8_MESSAGE(102, step, "empty completed sweep reports 102");
   TEST_ASSERT_FALSE_MESSAGE(valid, "all-zero completed sweep stays invalid");

@@ -3,29 +3,13 @@
 #include <OpenHaldexC6_WiFi.h>
 #include <OpenHaldexC6_OTA.h> // otaWebClientActive(): bridge-mode browsers hold WiFi up
 #include <OpenHaldexC6_Analyzer.h> // setAnalyzerMode(): enabling the controller leaves analyzer mode
-#include <OpenHaldexC6_lowpower.h>
-#include "driver/usb_serial_jtag.h" // usb_serial_jtag_is_connected() - bench USB-host detection
-#include "esp_pm.h"       // release/acquire the no-light-sleep lock around deliberate sleep
-#include "esp_task_wdt.h" // hardware task watchdog - reboots on a full control-path deadlock
+#include <OpenHaldexC6_lowpower.h>         // Edge: pure, host-tested sleep / wake / sleep auto-setup seams
+#include <OpenHaldexC6_Calculations.h>     // haldexLearnActive / longLearnActive: a running Learn holds off low power
+#include "driver/usb_serial_jtag.h"        // Edge: usb_serial_jtag_is_connected() - bench USB-host detection
+#include "esp_pm.h"                // release/take the no-light-sleep lock around deliberate sleep
+#include "esp_task_wdt.h"                  // Edge: task watchdog on updateTriggers - reboots on a control-path deadlock
 
-// Toggle the ESP_PM_NO_LIGHT_SLEEP lock: held (light sleep blocked) while awake,
-// released only when the low-power state machine deliberately sleeps, re-acquired
-// on wake. No-op when CAN sleep is disabled (lock null).
-//
-// Defense-in-depth, currently redundant: main.cpp sets .light_sleep_enable=false,
-// so automatic light sleep is off at the esp_pm_configure level and this lock has
-// no effect today. It is kept deliberately so that if light_sleep_enable is ever
-// re-enabled, mid-drive light sleep (which can power-gate the TWAI domain and
-// stop the CAN controller) is still blocked without having to re-add this wiring.
-static inline void pmAllowLightSleep(bool allow)
-{
-  if (pmNoLightSleepLock == nullptr) return;
-  esp_pm_lock_handle_t lk = (esp_pm_lock_handle_t)pmNoLightSleepLock;
-  if (allow)
-    esp_pm_lock_release(lk); // deliberate sleep: let the SoC light-sleep
-  else
-    esp_pm_lock_acquire(lk); // awake: block light sleep so CAN stays up
-}
+// ---- Defines -------------------------------------------------------------------
 
 // Low-power state: 
 //   WATCHING = WiFi Active, Normal IO
@@ -33,6 +17,8 @@ static inline void pmAllowLightSleep(bool allow)
 //   using GPIO ISR Wake on the CAN_RX pins.
 #define LP_WATCHING 0
 #define LP_SLEEPING 1
+
+// ---- Statics -------------------------------------------------------------------
 
 static uint8_t  lpState              = LP_WATCHING;
 static uint32_t lpNoClientsSince     = 0;
@@ -42,16 +28,19 @@ static uint32_t lpLastHaldexSnap     = 0;
 static uint32_t lpChassisFps         = 0;
 static uint32_t lpHaldexFps          = 0;
 
+// Bench self-test (button held at power-up): owns the LED and keeps low power off.
+static volatile bool bootSelfTestActive = false;
+
 static uint32_t sleepCalSum          = 0; // chassis fps summed over the current window
 static uint16_t sleepCalSecs         = 0; // seconds in the current window
 
 // Bench mode support (PR #39): latches true the first time real CAN traffic is
 // seen on either bus this power cycle. Once set, benchMode stops suppressing
 // sleep - the unit is demonstrably harnessed - so a forgotten toggle can't
-// weaken the parked-car battery protection. The latch resets on boot; the
-// benchMode setting is also switched off (and persisted) at the same moment.
+// weaken the parked-car battery protection. The latch resets on boot; Edge
+// also switches the benchMode setting off (and saves it) at the same moment.
 static bool everSawCANThisSession = false;
-// Chassis bus specifically seen this power cycle. Sleep auto-setup measures the
+// Edge: chassis bus seen this power cycle. Sleep auto-setup measures the
 // chassis frame rate, so Haldex-only traffic must not let it run.
 static bool everSawChassisThisSession = false;
 
@@ -66,12 +55,28 @@ static bool     lpTasksSuspended      = false; // background periodic tasks park
 // showHaldexState logs to a serial port that is almost certainly closed.
 // Frame generators are only resumed in standalone mode (they were never
 // running in OEM mode - see setupTasks()).
-struct LpManagedTask { TaskHandle_t *handle; bool standaloneOnly; };
+struct LpManagedTask { TaskHandle_t *handle; };
 static const LpManagedTask lpManagedTasks[] = {
-  { &handle_broadcastOpenHaldex,   false },
-  { &handle_showHaldexState,       false },
-  { &handle_standaloneFrames,      true  },
+  { &handleBroadcastOpenHaldex },
+  { &handleShowHaldexState },
+  { &handleStandaloneFrames }, // runs in both modes, idles itself when not needed (V11.00.7)
 };
+
+// ---- Small helpers -------------------------------------------------------------
+
+// Light sleep is only allowed while the low-power state machine has
+// deliberately put the module to sleep (light sleep can power down the TWAI
+// controller mid-drive). No-op when CAN sleep is off (no lock).
+static void pmAllowLightSleep(bool allow)
+{
+  if (pmNoLightSleepLock == nullptr)
+    return;
+  esp_pm_lock_handle_t lk = (esp_pm_lock_handle_t)pmNoLightSleepLock;
+  if (allow)
+    esp_pm_lock_release(lk);
+  else
+    esp_pm_lock_acquire(lk);
+}
 
 // GPIO ISRs - fire on the first falling edge of CAN_RX while the
 // transceivers are parked in standby. The TCAN1044 in standby still drives
@@ -82,10 +87,10 @@ static const LpManagedTask lpManagedTasks[] = {
 static void IRAM_ATTR onCanWakeEdge()
 {
   canWakeRequest = true;
-  if (handle_updateTriggers)
+  if (handleUpdateTriggers)
   {
     BaseType_t higherPriorityTaskWoken = pdFALSE;
-    vTaskNotifyGiveFromISR(handle_updateTriggers, &higherPriorityTaskWoken);
+    vTaskNotifyGiveFromISR(handleUpdateTriggers, &higherPriorityTaskWoken);
     portYIELD_FROM_ISR(higherPriorityTaskWoken);
   }
 }
@@ -149,8 +154,6 @@ static void lpResumeBackgroundTasks()
   if (!lpTasksSuspended) return;
   for (uint8_t i = 0; i < sizeof(lpManagedTasks) / sizeof(lpManagedTasks[0]); i++)
   {
-    if (lpManagedTasks[i].standaloneOnly && !isStandalone) continue;
-    
     TaskHandle_t handle = *lpManagedTasks[i].handle;
     if (handle && eTaskGetState(handle) == eSuspended)
     {
@@ -160,13 +163,33 @@ static void lpResumeBackgroundTasks()
   lpTasksSuspended = false;
 }
 
+// ---- Setup ---------------------------------------------------------------------
+
+void setupIO()
+{
+  // using the TCAN1044 for CAN control
+  pinMode(CAN0_RS, OUTPUT);   // gpio for controlling can_0 state - enabled or disabled
+  pinMode(CAN1_RS, OUTPUT);   // gpio for controlling can_0 slope - enabled or disabled
+  digitalWrite(CAN0_RS, LOW); // set chip enable
+  digitalWrite(CAN1_RS, LOW); // set chip enable
+
+  pinMode(gpioHbIn, INPUT_PULLDOWN);    // gpio for handbrake in signal (pulldown so floating harness draws 0mA)
+  pinMode(gpioBrakeIn, INPUT_PULLDOWN); // gpio for brake in signal (pulldown so floating harness draws 0mA)
+  pinMode(gpioHbOut, OUTPUT);    // gpio for handbrake out signal
+  pinMode(gpioBrakeOut, OUTPUT); // gpio for brake out signal
+
+  strip.begin();            // begin RGB LED onboard
+  strip.setBrightness(255); // always full library scale; brightness controlled via color values
+}
+
 // One second of the sleep auto-setup. Counts only while nobody is connected,
 // the car is parked with the ignition off (KL15, where the car sends it) and
 // CAN has been seen this session (not on the bench). Anything else restarts
 // the 15 min window.
 static void sleepCalTick(bool noClients)
 {
-  const bool parked = sleepCalParked(received_vehicle_speed, received_vehicle_rpm, hasCANChassis, ignitionOn());
+  // Edge: the decisions are the pure seams in OpenHaldexC6_lowpower.h
+  const bool parked = sleepCalParked(receivedVehicleSpeed, receivedVehicleRpm, hasCANChassis, ignitionOn());
   if (!sleepCalCounts(noClients, parked, everSawChassisThisSession))
   {
     sleepCalSum = 0;
@@ -188,55 +211,40 @@ static void sleepCalTick(bool noClients)
   sleepCalAvgFps = (uint16_t)(sleepCalSum / sleepCalSecs);
   lpWakeThresholdFps = sleepCalThreshold(sleepCalAvgFps, SLEEP_CAL_MARGIN_FPS);
   sleepCalState = SLEEP_CAL_DONE;
-  // Clear the window so a later re-arm measures a fresh 15 minutes instead of
-  // completing on its first sample with the old 900 s count.
+  // Edge: clear the window so a later re-arm measures a fresh 15 minutes
+  // instead of completing on its first sample with the old count.
   sleepCalSum = 0;
   sleepCalSecs = 0;
   DEBUG("Sleep auto-setup: parked avg %u fps -> wake threshold %u fps",
         (unsigned)sleepCalAvgFps, (unsigned)lpWakeThresholdFps);
 }
 
-void setupIO()
+// Step to the next mode, as both mode buttons do. Standalone skips Expert and
+// never lands on Stock (Stock = passthrough, which standalone doesn't have).
+// V11.00.8: one copy for both buttons (it was two identical 35-line copies).
+static void cycleToNextMode()
 {
-  // using the TCAN1044 for CAN control
-  pinMode(CAN0_RS, OUTPUT);   // gpio for controlling can_0 state - enabled or disabled
-  pinMode(CAN1_RS, OUTPUT);   // gpio for controlling can_0 slope - enabled or disabled
-  digitalWrite(CAN0_RS, LOW); // set chip enable
-  digitalWrite(CAN1_RS, LOW); // set chip enable
+  if (disableController)
+  {
+    return; // controller disabled: the mode stays Stock (same rule as requestMode)
+  }
 
-  pinMode(gpio_hb_in, INPUT_PULLDOWN);    // gpio for handbrake in signal (pulldown so floating harness draws 0mA)
-  pinMode(gpio_brake_in, INPUT_PULLDOWN); // gpio for brake in signal (pulldown so floating harness draws 0mA)
-  pinMode(gpio_hb_out, OUTPUT);    // gpio for handbrake out signal
-  pinMode(gpio_brake_out, OUTPUT); // gpio for brake out signal
-
-  strip.begin();            // begin RGB LED onboard
-  strip.setBrightness(255); // always full library scale; brightness controlled via color values
-}
-
-void modeChange(void)
-{
-#if enableDebug
-  DEBUG("Internal mode button pressed!");
-#endif
-  if (disableOnboardButton)
-    return; // onboard button disabled, ignore press
-
-  // read-modify-write of state.mode races the CAN and web tasks - hold the lock
-  xSemaphoreTake(stateMutex, portMAX_DELAY);
-  uint8_t next_mode = (uint8_t)state.mode + 1; // Determine the next mode in the sequence.
+  // Edge: read-modify-write of state.mode races the CAN, frame and web tasks
+  StateLock lock;
+  uint8_t nextMode = (uint8_t)state.mode + 1; // Determine the next mode in the sequence.
 
   if (isStandalone)
   {
     // In standalone mode, skip MODE_EXPERT when cycling through modes as it's not used.
-    if (next_mode == MODE_EXPERT)
+    if (nextMode == MODE_EXPERT)
     {
-      next_mode++;
+      nextMode++;
     }
   }
 
-  if (next_mode < (uint8_t)openhaldex_mode_t_MAX)
+  if (nextMode < (uint8_t)openHaldexMode_t_MAX)
   {
-    state.mode = (openhaldex_mode_t)next_mode; // If the next mode is valid, change the current mode to it.
+    state.mode = (openHaldexMode_t)nextMode; // If the next mode is valid, change the current mode to it.
   }
   // On overflow, start over from MODE_STOCK.
   else
@@ -251,30 +259,53 @@ void modeChange(void)
     }
   }
   lastMode = state.mode;
-  xSemaphoreGive(stateMutex);
+}
+
+void modeChange(void)
+{
+#if enableDebug
+  DEBUG("Internal mode button pressed!");
+#endif
+  if (disableOnboardButton)
+    return; // onboard button disabled, ignore press
+  cycleToNextMode();
 }
 
 bool requestMode(uint8_t mode)
 {
-  // Shared by the web API and BLE: validate, then write mode + lastMode as one
-  // unit under the lock so a reader never sees them disagree.
-  if (mode >= (uint8_t)openhaldex_mode_t_MAX || disableController)
+  if (mode >= (uint8_t)openHaldexMode_t_MAX || disableController)
   {
     return false;
   }
 
-  xSemaphoreTake(stateMutex, portMAX_DELAY);
+  // Edge: mode + lastMode written as one unit under the lock (web, BLE, ESP-NOW,
+  // serial lab all come through here). Callers must not hold stateMutex.
+  StateLock lock;
   if (isStandalone && mode == MODE_STOCK)
   {
-    state.mode = (openhaldex_mode_t)lastMode; // Stock is passthrough-only: standalone keeps the last driving mode
+    state.mode = (openHaldexMode_t)lastMode; // Stock is passthrough-only: standalone keeps the last driving mode
   }
   else
   {
-    state.mode = (openhaldex_mode_t)mode;
+    state.mode = (openHaldexMode_t)mode;
   }
   lastMode = state.mode;
-  xSemaphoreGive(stateMutex);
   return true;
+}
+
+// Standalone on / off (V11.00.12). Stock is passthrough-only and standalone has no
+// car frames to pass through, so switching standalone on while in Stock moves to FWD
+// - the same place the mode button lands when it wraps in standalone. Used by the
+// web UI, the gauges (ESP-NOW) and the serial lab, so they all behave the same.
+void setStandaloneMode(bool on)
+{
+  StateLock lock; // Edge: the frame task reads isStandalone and state.mode together
+  isStandalone = on; // the frame task follows on its own (ownFramesActive)
+  if (isStandalone && state.mode == MODE_STOCK && !disableController)
+  {
+    state.mode = MODE_FWD;
+    lastMode = state.mode;
+  }
 }
 
 void setControllerDisabled(bool disabled)
@@ -282,14 +313,9 @@ void setControllerDisabled(bool disabled)
   disableController = disabled;
   if (disableController)
   {
-    xSemaphoreTake(stateMutex, portMAX_DELAY);
+    StateLock lock; // Edge
     state.mode = MODE_STOCK;
     lastMode = 0;
-    xSemaphoreGive(stateMutex);
-  }
-  if (!disableController && analyzerMode)
-  {
-    setAnalyzerMode(false);
   }
 }
 
@@ -302,37 +328,7 @@ void modeChangeExt(void)
     return; // external button disabled, ignore press
   if (extBtnForceMode)
     return; // Hold mode: short press has no effect; only hold triggers force mode
-
-  xSemaphoreTake(stateMutex, portMAX_DELAY); // same read-modify-write as modeChange
-  uint8_t next_mode = (uint8_t)state.mode + 1; // Determine the next mode in the sequence.
-
-  if (isStandalone)
-  {
-    // In standalone mode, skip MODE_EXPERT when cycling through modes, as it's not used.
-    if (next_mode == MODE_EXPERT)
-    {
-      next_mode++;
-    }
-  }
-
-  if (next_mode < (uint8_t)openhaldex_mode_t_MAX)
-  {
-    state.mode = (openhaldex_mode_t)next_mode; // If the next mode is valid, change the current mode to it
-  }
-  // On overflow, start over from MODE_STOCK.
-  else
-  {
-    if (!isStandalone)
-    {
-      state.mode = MODE_STOCK;
-    }
-    else
-    {
-      state.mode = MODE_FWD;
-    }
-  }
-  lastMode = state.mode;
-  xSemaphoreGive(stateMutex);
+  cycleToNextMode();
 }
 
 void modeChangeExtLong(void)
@@ -344,10 +340,13 @@ void modeChangeExtLong(void)
   extButtonForceModeFlag = true;
 }
 
+// Button let go: ends the "hold to force the mode" (V11.00.8 - this was never
+// bound, so one hold forced the mode until reboot). Also fires after a short
+// press, where clearing an already-clear flag does nothing.
 void modeChangeExtLongOff(void)
 {
 #if enableDebug
-  DEBUG("External mode button long pressed!");
+  DEBUG("External mode button released");
 #endif
 
   extButtonForceModeFlag = false;
@@ -360,41 +359,139 @@ void setupButtons()
   btnMode.setMenuLevel(0);           // Use the functions bound to the first menu associated with the button
   btnMode.setMode(Mode_Synchronous); // can be caught in the main loop - no rush
 
-  btnMode_ext.setMenuCount(0);
-  btnMode_ext.setMenuLevel(0);           // Use the functions bound to the first menu associated with the button
-  btnMode_ext.setMode(Mode_Synchronous); // can be caught in the main loop - no rush
+  btnModeExt.setMenuCount(0);
+  btnModeExt.setMenuLevel(0);           // Use the functions bound to the first menu associated with the button
+  btnModeExt.setMode(Mode_Synchronous); // can be caught in the main loop - no rush
 
   // InterruptButton::m_RTOSservicerStackDepth = 4096; // Use larger values for more memory intensive functions if using Asynchronous mode.
   btnMode.bind(Event_KeyPress, 0, &modeChange);            // short press: cycle mode
   btnMode.bind(Event_LongKeyPress, 0, &resetWifi); // long press: clear WiFi password + restore default SSID, restart AP in first-run setup mode
 
-  btnMode_ext.bind(Event_KeyPress, 0, &modeChangeExt);         // short press: cycle mode (external button)
-  btnMode_ext.bind(Event_LongKeyPress, 0, &modeChangeExtLong); // long press: force mode (external button)
-  // btnMode.bind(Event_KeyDown, 0, &modeChangeExtLongOff);
+  btnModeExt.bind(Event_KeyPress, 0, &modeChangeExt);         // short press: cycle mode (external button)
+  btnModeExt.bind(Event_LongKeyPress, 0, &modeChangeExtLong); // long press: force mode (external button)
+  btnModeExt.bind(Event_KeyUp, 0, &modeChangeExtLongOff);     // released: stop forcing
 }
+
+// ---- Bench self-test (button held at power-up) ---------------------------------
+// For bench-testing boards without joining the WiFi. Hold the onboard mode
+// button while powering up:
+//   1. the LED shows red, green, blue, pink, cyan, white at full brightness
+//      (every channel lit on its own, whatever the saved LED brightness is);
+//   2. let go of the button (the LED stays off until you do);
+//   3. with CHS and HDX wired together, the CAN loop test runs once a second:
+//      fast green blink = both directions got through, solid red = they didn't.
+//      It follows the wiring live (unplug the link and it goes red) until the
+//      next power-up. Everything else starts as normal; the LED just stays the
+//      test's until then, and low power is held off so the transceivers stay on.
+// The button pin is read here before setupButtons(): InterruptButton configures
+// the pin on its first bind(), and if it started with the button down, the
+// release would count as a short press and change the mode. So this waits for
+// the release first.
+
+bool bootSelfTestCheck()
+{
+  pinMode(gpioMode, INPUT_PULLDOWN); // pressed = HIGH; InterruptButton sets the same pull-down on bind()
+  delay(5);
+  for (uint8_t i = 0; i < 10; i++) // held for 100 ms solid: not a glitch at power-up
+  {
+    if (digitalRead(gpioMode) != HIGH)
+      return false;
+    delay(10);
+  }
+
+  DEBUG("Self-test: mode button held at power-up - LED colour cycle, then CAN loop test");
+
+  static const uint8_t colours[][3] = {
+      {255, 0, 0},    // red
+      {0, 255, 0},    // green
+      {0, 0, 255},    // blue
+      {255, 16, 240}, // neon pink (mode 3)
+      {0, 255, 255},  // cyan
+      {255, 255, 255} // white
+  };
+  for (const auto &c : colours)
+  {
+    strip.setLedColorData(ledChannel, c[0], c[1], c[2]);
+    strip.show();
+    delay(500);
+  }
+  strip.setLedColorData(ledChannel, 0, 0, 0);
+  strip.show();
+
+  // Wait for the release (see above). 10 s cap so a stuck button can't hang the boot.
+  const uint32_t waitStart = millis();
+  uint8_t releasedReads = 0;
+  while (releasedReads < 5 && (millis() - waitStart) < 10000UL)
+  {
+    releasedReads = (digitalRead(gpioMode) == HIGH) ? 0 : releasedReads + 1;
+    delay(10);
+  }
+  return true;
+}
+
+static void bootSelfTestTask(void *arg)
+{
+  const uint8_t both = LOOP_CHS_TO_HDX | LOOP_HDX_TO_CHS;
+  bool pass = false;
+  bool started = false;
+  uint8_t step = 0; // 100 ms steps: test sent at 0, read at 3, repeats every 10 (1 s)
+  while (1)
+  {
+    if (step == 0)
+    {
+      started = canLoopTestStart(); // refuses only on a moving car
+    }
+    else if (step == 3) // two 8-byte frames take well under 1 ms - 300 ms is plenty
+    {
+      const uint8_t seen = canLoopTestSeen();
+      const bool nowPass = started && (seen & both) == both;
+      if (nowPass != pass)
+        DEBUG("Self-test: CAN loop %s (seen bits 0x%02X)", nowPass ? "PASS" : "FAIL", (unsigned)seen);
+      pass = nowPass;
+    }
+
+    if (pass && (step & 1))
+      strip.setLedColorData(ledChannel, 0, 0, 0);
+    else if (pass)
+      strip.setLedColorData(ledChannel, 0, 255, 0); // fast green blink (5 Hz) = loop OK
+    else
+      strip.setLedColorData(ledChannel, 255, 0, 0); // solid red = loop failed / not wired
+    strip.show();
+
+    step = (step + 1) % 10;
+    vTaskDelay(pdMS_TO_TICKS(100));
+  }
+}
+
+void bootSelfTestStart()
+{
+  bootSelfTestActive = true; // updateTriggers stops writing the mode colour and stays out of low power
+  xTaskCreate(bootSelfTestTask, "bootSelfTest", 3072, NULL, 3, NULL);
+}
+
+// ---- Main code -----------------------------------------------------------------
 
 void updateTriggers(void *arg)
 {
-  // Subscribe this supervisor to the hardware task watchdog. It always loops on
-  // a bounded cadence (<=2s even in aggressive sleep) and it takes stateMutex
-  // for the LED below, so if the shared mutex is ever lost and the whole control
-  // path deadlocks on portMAX_DELAY, this task stalls too and the watchdog
-  // reboots the module - the only net that recovers a mutex deadlock. The 8s
-  // timeout is well clear of the normal 500ms / 2s cadence so it can't false-trip.
+  // Edge: subscribe this supervisor to the task watchdog. It loops on a bounded
+  // cadence (500 ms, at most 2 s in aggressive sleep) and takes stateMutex for
+  // the LED below, so if the control path ever deadlocks on the mutex this
+  // task stalls too and the watchdog reboots the module. The sdkconfig already
+  // starts the task watchdog at 5 s with panic, so the add below succeeds and
+  // that is the timeout in use; 5 s is well clear of the normal cadence. The
+  // 8 s init branch only runs if the watchdog was not started at boot.
   bool wdtSubscribed = (esp_task_wdt_add(NULL) == ESP_OK);
   if (!wdtSubscribed)
   {
-    // Task WDT not initialised yet (or add failed) - init it, then subscribe.
-    esp_task_wdt_config_t wdt_cfg = {};
-    wdt_cfg.timeout_ms = 8000;
-    wdt_cfg.idle_core_mask = 0;
-    wdt_cfg.trigger_panic = true;
-    esp_task_wdt_init(&wdt_cfg);
+    // Task WDT not initialised yet (or add failed): init it, then subscribe.
+    esp_task_wdt_config_t wdtCfg = {};
+    wdtCfg.timeout_ms = 8000;
+    wdtCfg.idle_core_mask = 0;
+    wdtCfg.trigger_panic = true;
+    esp_task_wdt_init(&wdtCfg);
     wdtSubscribed = (esp_task_wdt_add(NULL) == ESP_OK);
     if (!wdtSubscribed)
     {
-      // Subscription failed even after init (e.g. WDT resource limits). The
-      // deadlock backstop is now absent - surface it rather than fail silently.
       DEBUG("Task WDT subscription failed - deadlock backstop disabled for updateTriggers");
     }
   }
@@ -402,11 +499,13 @@ void updateTriggers(void *arg)
   while (1)
   {
     if (wdtSubscribed)
-      esp_task_wdt_reset(); // pet the dog every iteration, on every code path below
+      esp_task_wdt_reset(); // every iteration, on every code path below
 
     const uint32_t now = millis();
-    hasCANChassis = (lastCANChassisTick > 0) && ((now - (uint32_t)lastCANChassisTick) <= canHealthTimeoutMs); // 1000ms timeout for CAN health - if we haven't received a message in 1000ms, consider the CAN connection unhealthy
-    hasCANHaldex = (lastCANHaldexTick > 0) && ((now - (uint32_t)lastCANHaldexTick) <= canHealthTimeoutMs);    // 1000ms timeout for CAN health - if we haven't received a message in 1000ms, consider the CAN connection unhealthy
+    const uint32_t lastChassisMs = lastCANChassisTick; // copies: the CAN tasks write these
+    const uint32_t lastHaldexMs = lastCANHaldexTick;
+    hasCANChassis = (lastChassisMs != 0) && ((now - lastChassisMs) <= canHealthTimeoutMs); // healthy = a frame within canHealthTimeoutMs (1000 ms)
+    hasCANHaldex = (lastHaldexMs != 0) && ((now - lastHaldexMs) <= canHealthTimeoutMs);
 
     // Fail safe on signal loss: parseCAN only ever overwrites these on frame
     // arrival, so on bus loss they latch their last value forever. In
@@ -414,18 +513,24 @@ void updateTriggers(void *arg)
     // stale ESP/hazard force flag holding a force mode on) indefinitely. Zero
     // them once the health timeout declares the bus dead so the speed/throttle
     // gates and force triggers see "no input" instead of the last frame.
-    // lastCANChassisTick > 0 keeps the boot state (never seen a frame) as-is.
-    if (!hasCANChassis && lastCANChassisTick > 0)
+    // lastChassisMs != 0 keeps the boot state (never seen a frame) as-is.
+    if (!hasCANChassis && lastChassisMs != 0)
     {
-      received_vehicle_speed = 0;
-      received_pedal_value = 0;
+      receivedVehicleSpeed = 0;
+      receivedPedalValue = 0;
       tcForceModeFlag = false;
       hazardForceModeFlag = false;
       isABSValid = false;
+      absBrakingFromCAN = false;  // no ABS frames = no ABS braking release latched on
+      kugaCarTorqueCeiling = 0xFFFF; // V11.00.11: no car ESP ceiling either
+      kugaCar211Valid = false;       // V11.00.13: and no car 0x211 to build our OEM lock request frame on
+      lrCar20AValid = lrCar2B5Valid = lrCar250Valid = false; // V11.00.13 Land Rover: no car lock request frames to build on either
+      brakeFromCAN = false;       // same for the brake pedal...
+      handbrakeFromCAN = false;   // ...and the handbrake
     }
-    if (!hasCANHaldex && lastCANHaldexTick > 0)
+    if (!hasCANHaldex && lastHaldexMs != 0)
     {
-      received_haldex_engagement = 0; // stale engagement would freeze telemetry and poison a running learn
+      receivedHaldexEngagement = 0; // stale engagement would freeze telemetry and poison a running learn
     }
 
     if (hasCANChassis)
@@ -433,40 +538,34 @@ void updateTriggers(void *arg)
     if (hasCANChassis || hasCANHaldex)
     {
       everSawCANThisSession = true; // real bus seen: bench mode (if on) stops holding WiFi up from here on
-      // Clear the setting itself too, not just its effect for this power cycle.
-      // Otherwise a unit left with Bench Mode on boots next time with the car
-      // asleep (no CAN yet), holds WiFi up, and drains the battery until the car
-      // wakes. writeEEP persists the change on its next pass.
+      // Edge: clear the setting itself too, not just its effect for this power
+      // cycle. Otherwise a unit left in Bench Mode boots next time with the car
+      // asleep, holds WiFi up and drains the battery. writeEEP saves it.
       if (benchMode)
         benchMode = false;
     }
 
-    // Gen41 Bus0 heartbeat liveness: parseCAN_chs only ever sets these true on
-    // frame arrival, so unplugging the Haldex left the dashboard reporting
-    // "alive" forever. Age each flag off its own timestamp so liveness goes
-    // false when the heartbeat stops, even while the rest of the chassis bus
-    // is still healthy. Timestamps are never 0 once a heartbeat has been seen.
-    // Checked under stateMutex, matching the paired flag+timestamp writes in
-    // parseCAN_chs, so a heartbeat landing mid-check cannot be cleared.
+    // Edge: Gen4.1 Bus0 heartbeat liveness. The chassis task only ever sets
+    // these true on arrival, so an unplugged Haldex read "alive" forever. Age
+    // each flag off its own timestamp, under stateMutex to match the paired
+    // flag + timestamp writes, so a heartbeat landing mid-check is not cleared.
     xSemaphoreTake(stateMutex, portMAX_DELAY);
-    if (received_haldex_alive_bus0 &&
-        (now - received_haldex_alive_bus0_ms) > canHealthTimeoutMs)
+    if (receivedHaldexAliveBus0 && (now - receivedHaldexAliveBus0Ms) > canHealthTimeoutMs)
     {
-      received_haldex_alive_bus0 = false;
+      receivedHaldexAliveBus0 = false;
     }
-    if (received_drivetrain_state_ok &&
-        (now - received_drivetrain_state_ms) > canHealthTimeoutMs)
+    if (receivedDrivetrainStateOk && (now - receivedDrivetrainStateMs) > canHealthTimeoutMs)
     {
-      received_drivetrain_state_ok = false;
+      receivedDrivetrainStateOk = false;
     }
     xSemaphoreGive(stateMutex);
 
-    // Low-power WiFi management.
+    // Low-power WiFi management
     // Standalone: Haldex bus fps. OEM: chassis bus fps.
     //
     // LP_WATCHING : no clients + canActive false for watchMs -> shut WiFi+LED -> LP_SLEEPING
     // LP_SLEEPING : canActive -> restore WiFi -> LP_WATCHING
-    //               CPU auto-sleeps via esp_pm_configure in main.cpp when FreeRTOS is idle.
+    //               (Edge: no automatic light sleep - main.cpp sets light_sleep_enable false.)
     //
     // Aggressive add-on (canSleepAggressive=true): while LP_SLEEPING we also
     // put the CAN transceivers in standby and suspend the background
@@ -510,16 +609,15 @@ void updateTriggers(void *arg)
       const bool noClients = (WiFi.softAPgetStationNum() == 0) && (WiFi.getMode() != WIFI_OFF) && !otaWebClientActive();
       // Standalone: Haldex fps >= fixed 50 fps threshold.
       // OEM: chassis fps >= lpWakeThresholdFps (UI slider, default 1100).
-      // Decision lives in the pure lpCanActive() seam (include/OpenHaldexC6_lowpower.h)
-      // so the shipped logic is pinned by the native Unity test.
+      // Edge: the decision is the pure lpCanActive() seam (OpenHaldexC6_lowpower.h).
       const bool canActive = lpCanActive(isStandalone, lpHaldexFps, lpChassisFps, lpWakeThresholdFps);
-      // Bench override: a USB host on the USB Serial/JTAG port (plugged into a
-      // PC) keeps the AP up and wakes a sleeping box, so the dashboard is
-      // reachable without a CAN source. False in the car (vehicle-powered, no
-      // USB host), so normal low-power behaviour is unchanged there.
+      // Edge bench override: a USB host on the USB Serial/JTAG port (plugged
+      // into a PC) keeps the AP up and wakes a sleeping box. False in the car
+      // (vehicle-powered, no USB host), so low power there is unchanged.
       const bool usbHostConnected = usb_serial_jtag_is_connected();
-      // Bench mode (upstream): with no real CAN seen this session, hold the AP up
-      // exactly like an active bus. Latches off once traffic appears.
+      // Bench mode: with no real CAN seen this session, behave as if the bus
+      // were active so LP_WATCHING never sleeps. The instant traffic appears
+      // (everSawCANThisSession latches) this stops applying.
       const bool benchHold = benchMode && !everSawCANThisSession;
 
       // Sleep auto-setup: hold sleep off until the parked bus has been measured once.
@@ -528,17 +626,20 @@ void updateTriggers(void *arg)
         sleepCalTick(noClients);
       else if (!sleepCalHold)
       {
-        sleepCalSum = 0; // not armed (declined, done, standalone): no partial window carries into a re-arm
+        sleepCalSum = 0; // Edge: not armed - no partial window carries into a re-arm
         sleepCalSecs = 0;
       }
 
       switch (lpState)
       {
       case LP_WATCHING:
-        // canSleepEnabled is the UI toggle; it gates this WiFi shutdown as well as
-        // the CPU frequency scaling in main.cpp. sleepCalHold keeps the radio up
-        // until the parked bus has been measured once.
-        if (canSleepEnabled && lpShouldSleep(noClients, canActive || benchHold || sleepCalHold, usbHostConnected))
+        // canSleepEnabled is the UI toggle: it used to gate only the CPU
+        // frequency scaling in main.cpp, never this WiFi shutdown, so turning
+        // it off did nothing visible (PR #39 fix).
+        // Self-test: loop frames aren't counted as traffic, so it holds sleep off.
+        // A running Learn or Long Learn holds it off too (it needs the frames task
+        // and both transceivers for its whole run).
+        if (canSleepEnabled && lpShouldSleep(noClients, canActive || benchHold || sleepCalHold || bootSelfTestActive || haldexLearnActive || longLearnActive, usbHostConnected))
         {
           if (lpNoClientsSince == 0)
             lpNoClientsSince = now;
@@ -550,12 +651,11 @@ void updateTriggers(void *arg)
           {
             lowPowerMode = true;
             lpState = LP_SLEEPING;
+            pmAllowLightSleep(true);
             DEBUG("Low power: no clients + CAN idle (%lu fps) - shutting down WiFi+LED%s",
                   (unsigned long)(isStandalone ? lpHaldexFps : lpChassisFps),
                   canSleepAggressive ? " + transceivers standby (ISR wake)" : "");
-            // Deliberate sleep: allow light sleep now (releases the awake lock).
-            pmAllowLightSleep(true);
-            strip.setLedColorData(led_channel, 0, 0, 0);
+            strip.setLedColorData(ledChannel, 0, 0, 0);
             strip.show();
             // Aggressive: shutdown transceivers immediately and suspend background
             // periodic tasks. Wake is purely ISR-driven on the CAN_RX pins.
@@ -602,9 +702,10 @@ void updateTriggers(void *arg)
           lowPowerMode = false;
           lpNoClientsSince = 0;
           lpState = LP_WATCHING;
-          DEBUG("Low power: waking (%s) - restoring WiFi",
-                usbHostConnected ? "USB host connected"
-                                 : "CAN active");
+          DEBUG("Low power: waking (%s, %lu fps, threshold %u) - restoring WiFi",
+                usbHostConnected ? "USB host connected" : "CAN active",
+                (unsigned long)(isStandalone ? lpHaldexFps : lpChassisFps),
+                (unsigned)lpWakeThresholdFps);
           rebootWiFi = true;
         }
         // Light sleep stays blocked by the PM lock except while deliberately asleep.
@@ -612,63 +713,59 @@ void updateTriggers(void *arg)
       }
     }
 
-    // Analyzer mode: keep buttons + CAN recovery, but skip brake/handbrake IO outputs.
-    if (analyzerMode)
-    {
-      canBusRecovery();
-
-      vTaskDelay(updateTriggersRefresh / portTICK_PERIOD_MS);
-      continue;
-    }
+    // 2026-12-08: analyzer mode no longer skips the brake / handbrake outputs -
+    // the controller runs as normal while logging.
 
     btnMode.processSyncEvents();     // Only required if using sync events
-    btnMode_ext.processSyncEvents(); // Only required if using sync events
+    btnModeExt.processSyncEvents(); // Only required if using sync events
 
-    handbrakeSignalActive = digitalRead(gpio_hb_in);
-    brakeSignalActive = digitalRead(gpio_brake_in);
+    handbrakeSignalActive = digitalRead(gpioHbIn);
+    brakeSignalActive = digitalRead(gpioBrakeIn);
 
     if (followHandbrake)
     {
       bool hbOut = invertHandbrake ? !handbrakeSignalActive : handbrakeSignalActive;
-      digitalWrite(gpio_hb_out, hbOut);
+      digitalWrite(gpioHbOut, hbOut);
       handbrakeActive = hbOut;
     }
     else
     {
-      digitalWrite(gpio_hb_out, LOW);
+      digitalWrite(gpioHbOut, LOW);
       handbrakeActive = false;
     }
 
     if (followBrake)
     {
       bool brakeOut = invertBrake ? !brakeSignalActive : brakeSignalActive;
-      digitalWrite(gpio_brake_out, brakeOut);
+      digitalWrite(gpioBrakeOut, brakeOut);
       brakeActive = brakeOut;
     }
     else
     {
-      digitalWrite(gpio_brake_out, LOW);
+      digitalWrite(gpioBrakeOut, LOW);
       brakeActive = false;
     }
 
     // Poll both controllers and drive the bus-off recovery state machine.
     canBusRecovery();
 
-    if (!lowPowerMode)
+    if (!lowPowerMode && !bootSelfTestActive) // self-test owns the LED until the next power-up
     {
-      xSemaphoreTake(stateMutex, portMAX_DELAY);
-      const openhaldex_mode_t ledMode = state.mode; // snapshot for the LED colour
-      xSemaphoreGive(stateMutex);
+      openHaldexMode_t ledMode;
+      {
+        StateLock lock; // Edge: snapshot for the LED colour
+        ledMode = state.mode;
+      }
       switch (ledMode)
       {
       case 0:
-        strip.setLedColorData(led_channel, ledBrightness, 0, 0); // red
+        strip.setLedColorData(ledChannel, ledBrightness, 0, 0); // red
         break;
       case 1:
-        strip.setLedColorData(led_channel, 0, ledBrightness, 0); // green
+        strip.setLedColorData(ledChannel, 0, ledBrightness, 0); // green
         break;
       case 2:
-        strip.setLedColorData(led_channel, 0, 0, ledBrightness); // blue
+        strip.setLedColorData(ledChannel, 0, 0, ledBrightness); // blue
         break;
       case 3:
       {
@@ -676,14 +773,14 @@ void updateTriggers(void *arg)
         uint8_t r = (uint8_t)((255 * ledBrightness) / 255); // 255
         uint8_t g = (uint8_t)((16 * ledBrightness) / 255);
         uint8_t b = (uint8_t)((240 * ledBrightness) / 255);
-        strip.setLedColorData(led_channel, r, g, b); // scaled with brightness
+        strip.setLedColorData(ledChannel, r, g, b); // scaled with brightness
         break;
       }
       case 4:
-        strip.setLedColorData(led_channel, 0, ledBrightness, ledBrightness); // cyan
+        strip.setLedColorData(ledChannel, 0, ledBrightness, ledBrightness); // cyan
         break;
       case 5:
-        strip.setLedColorData(led_channel, ledBrightness, ledBrightness, ledBrightness); // white
+        strip.setLedColorData(ledChannel, ledBrightness, ledBrightness, ledBrightness); // white
         break;
       }
       strip.show(); // Update the LED strip to reflect the new colour settings

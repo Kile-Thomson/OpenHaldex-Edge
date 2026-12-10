@@ -2,6 +2,27 @@ let currentEditCell = null; // global flag for current editted cell
 
 const MODE_NAMES = ["Stock", "FWD", "50:50", "60:40", "75:25", "Expert"]; // mode names as Strings
 
+// MQB drive mode select ("Charisma"). Numbers from the MQB K-matrix and jilleb/MQB-FPA
+// (https://github.com/jilleb/MQB-FPA). Drive profiles: what the driver picked (Charisma_07).
+const DRIVE_PROFILE_NAMES = [
+  "None", "Comfort", "Normal", "Sport", "Offroad", "Eco", "Race", "Individual",
+  "Range / PHEV 1", "Lift / PHEV 2", "Snow / PHEV 3", "Offroad Individual / PHEV 4",
+];
+// Requested / actual mode for one system (Charisma_01 requests, Allrad_03 / Quersperre_03 replies)
+const CHARISMA_MODE_NAMES = [
+  "No Function", "Comfort", "Normal", "Sport", "Offroad", "Eco", "Race", "Individual / Eco+",
+  "On", "Off", "Snow", "Car-Specific 11", "Car-Specific 12", "Car-Specific 13", "Reserved 14", "Reserved 15",
+];
+// Status the Haldex / VAQ reports with its mode (K-matrix ALR_Charisma_Status)
+const CHARISMA_STATUS_NAMES = ["Starting Up", "Available", "Not Available", "Out of Step (Driver)"];
+const DRIVE_MODE_NOT_SET = 255; // "N/A" in the drive mode table
+// Default table: Comfort = Stock, Sport = 60:40, Race = 50:50, Individual = Expert, the rest N/A
+const DRIVE_MODE_DEFAULTS = [255, 0, 255, 3, 255, 255, 2, 5, 255, 255, 255, 255];
+const DRIVE_MODE_GENS = [50, 51, 52]; // Gen5 VW (MQB): the firmware reads the drive mode select
+const VOLVO_SAAB_GENERATIONS = [21, 3, 31, 43, 44, 53];
+// Generations whose wheel speeds give per-corner slip: PQ Bremse_3 and MQB ESP_19
+const SLIP_GENS = [1, 2, 4, 50, 51, 52];
+
 // Cached settings for banner force-mode display and state legend (loaded once from /api/settings)
 let _tcForceModeValue     = 2;
 let _hazardForceModeValue = 2;
@@ -13,6 +34,9 @@ let _haldexGeneration = 1;
 let _isStandalone = false;
 let _useCANifAvailable = false;
 let _disableController = false;
+let _driveModeForce = false; // "Use Drive Mode to Force Mode"
+let _driveModeForceValues = DRIVE_MODE_DEFAULTS.slice(); // until /api/settings loads
+let _canSpeedKbps = 500; // bus speed the controller runs at (from /api/settings)
 // Floor gap between the end of one dashboard poll and the start of the next.
 // The poll loop is self-scheduling (see initDashboard): it fires the next
 // request as soon as the previous one settles, so the live rate tracks the
@@ -167,6 +191,29 @@ var currentLock = [
   [10, 20, 30, 40, 40, 40, 40],
 ];
 
+// Expert PT (pass-through) cells: same 7x7 layout as currentLock, 1 = PT. A PT
+// cell keeps its number in currentLock, so clearing PT brings it back.
+function blankPT() {
+  return Array.from({ length: throttleHeader.length }, () => new Array(speedHeader.length).fill(0));
+}
+function normalisePT(pt) {
+  const out = blankPT();
+  if (!Array.isArray(pt)) return out; // older firmware / backup: no PT cells
+  for (let t = 0; t < out.length; t++)
+    for (let sp = 0; sp < out[t].length; sp++) out[t][sp] = pt[t] && pt[t][sp] ? 1 : 0;
+  return out;
+}
+var currentPT = blankPT();
+
+// Steering-angle lock scale curve: breakpoints (deg) -> lock multiplier (%).
+// The Basic-tab sliders rebuild it on the controller; the curve chart edits the points.
+var steeringHeader = [0, 45, 90, 180, 360];
+var steeringScale = [100, 100, 80, 50, 20];
+// Throttle override for the steering scale: off by default, 40 % to 75 % pedal
+var steeringThrottleOverrideEnabled = false;
+var steeringThrottleOverrideStart = 40;
+var steeringThrottleOverrideFull = 75;
+
 // once the document is loaded, start running the script - start with getting settings
 // await doesn't seem to work well - so if settings aren't captured first, the page draws WHILE settings are being grabbed.
 // this is possible a hack, but I can't think of a better way to do it(!)
@@ -243,6 +290,10 @@ function initApp() {
   initExpertEditor();
   initTuneSelection();
   initTuneChart();
+  initSteeringCurve();
+  initCanTest();
+  initTouchGuards();
+  initDtc();
   initCalibrate();
   initLearn();
   initLongLearn();
@@ -253,6 +304,8 @@ function initApp() {
   initWifiSta("wifiSta"); // Diagnostics
   initWifiSta("otaWifiSta"); // Update tab copy: gets the phone online for the GitHub check
   initBackupRestore();
+  initCanTest();
+  initDtc();
   initOtaUpdate();
   initUpdateCheck();
   initFullscreen();
@@ -314,8 +367,11 @@ async function initStoredSettings() {
     const data = await fetchJson("/api/settings");
     if (!data) { initApp(); return; } // device unreachable - draw the UI with HTML defaults
     // values
-    document.getElementById("haldexGeneration").value =
-      data.haldexGeneration || 1;
+    // No "|| 1" fallback: a unit saved as a generation with no option (0 after a
+    // blank flash) used to show "Generation 1" while it ran no Gen1 frames. The
+    // box is left blank and says so; picking a generation fixes it.
+    showGenerationSetting(data.haldexGeneration);
+    _canSpeedKbps = data.canSpeedKbps || 500;
     document.getElementById("tcForceModeValue").value     = data.tcForceModeValue     ?? 2;
     document.getElementById("hazardForceModeValue").value  = data.hazardForceModeValue  ?? 2;
     document.getElementById("extBtnForceModeValue").value  = data.extBtnForceModeValue  ?? 2;
@@ -342,8 +398,11 @@ async function initStoredSettings() {
     const lockReleaseRange = document.getElementById("lockReleaseRampRange");
     const lockReleaseVal   = document.getElementById("lockReleaseRampValue");
     if (lockReleaseRange && data.lockReleaseRampMs !== undefined) {
-      lockReleaseRange.value = data.lockReleaseRampMs;
-      if (lockReleaseVal) lockReleaseVal.textContent = data.lockReleaseRampMs;
+      // from the ms value; above the slider (set through the old %/s key) shows as the slider maximum
+      const releaseMax = Number(lockReleaseRange.max) || 1000;
+      const releaseMs = Math.max(0, Math.min(releaseMax, Number(data.lockReleaseRampMs) || 0));
+      lockReleaseRange.value = releaseMs;
+      if (lockReleaseVal) lockReleaseVal.textContent = releaseMs;
     }
 
     const lockEngageRange = document.getElementById("lockEngageRampRange");
@@ -366,36 +425,19 @@ async function initStoredSettings() {
       if (lockEngageRange) lockEngageRange.disabled = !en;
     }
 
-    // Steering gain taper
-    const steerGainSliders = [
-      { range: "steeringGainStartRange", value: "steeringGainStartValue", key: "steeringGainStartDeg" },
-      { range: "steeringGainFullRange",  value: "steeringGainFullValue",  key: "steeringGainFullDeg" },
-      { range: "steeringGainFloorRange", value: "steeringGainFloorValue", key: "steeringGainFloor" },
-    ];
-    steerGainSliders.forEach(({ range, value, key }) => {
-      const rangeElem = document.getElementById(range);
-      const valueElem = document.getElementById(value);
-      if (rangeElem && data[key] !== undefined) {
-        rangeElem.value = data[key];
-        if (valueElem) valueElem.textContent = data[key];
-      }
-    });
-
-    const steerGainEnabledElem = document.getElementById("steeringGainEnabled");
-    if (steerGainEnabledElem) {
-      steerGainEnabledElem.checked = data.steeringGainEnabled || false;
-      const en = steerGainEnabledElem.checked;
-      steerGainSliders.forEach(({ range }) => {
-        const rangeElem = document.getElementById(range);
-        if (rangeElem) rangeElem.disabled = !en;
-        const container = document.getElementById(range.replace("Range", "Container"));
-        if (container) container.style.opacity = en ? "" : "0.4";
-      });
-    }
+    // Steering gain taper (sliders) and its curve
+    applySteerGainSliders(data);
 
     if (data.forceModesPriority !== undefined) {
       document.getElementById("forceModesPriority").value = data.forceModesPriority;
     }
+
+    // Drive mode select: on/off and the table (older firmware has neither, so keep the defaults)
+    _driveModeForce = data.driveModeForce === true;
+    if (Array.isArray(data.driveModeForceValues)) _driveModeForceValues = data.driveModeForceValues.slice();
+    const driveModeForceElem = document.getElementById("driveModeForce");
+    if (driveModeForceElem) driveModeForceElem.checked = _driveModeForce;
+    renderDriveModeTable();
 
     document.getElementById("FW_VERSION").textContent = data.FW_VERSION || "--";
 
@@ -424,6 +466,8 @@ async function initStoredSettings() {
       data.followHandbrake || false;
     document.getElementById("invertHandbrake").checked =
       data.invertHandbrake || false;
+    // Follow ABS defaults on: only an explicit false turns it off
+    document.getElementById("followABS").checked = data.followABS !== false;
 
     document.getElementById("broadcastOpenHaldexOverCAN").checked =
       data.broadcastOpenHaldexOverCAN || false;
@@ -438,13 +482,6 @@ async function initStoredSettings() {
     if (bpkCeilRange && data.bpkCeilingNm !== undefined) {
       bpkCeilRange.value = data.bpkCeilingNm;
       if (bpkCeilVal) bpkCeilVal.textContent = data.bpkCeilingNm;
-    }
-
-    const esp14FloorRange = document.getElementById("esp14MinFloorRange");
-    const esp14FloorVal   = document.getElementById("esp14MinFloorValue");
-    if (esp14FloorRange && data.esp14MinFloorPct !== undefined) {
-      esp14FloorRange.value = data.esp14MinFloorPct;
-      if (esp14FloorVal) esp14FloorVal.textContent = data.esp14MinFloorPct;
     }
 
     populateGeometry(data);
@@ -488,6 +525,8 @@ async function initStoredSettings() {
     if (espNowEnabledElem) espNowEnabledElem.checked = data.espNowEnabled !== false;
     const espNowControlElem = document.getElementById("espNowControl");
     if (espNowControlElem) espNowControlElem.checked = data.espNowControl !== false;
+    const canRelayElem = document.getElementById("canRelay");
+    if (canRelayElem) canRelayElem.value = String(data.canRelay ?? 0);
 
     _sleepCalState = data.sleepCalState ?? 0;
     _sleepCalAvgFps = data.sleepCalAvgFps ?? 0;
@@ -504,8 +543,11 @@ async function initStoredSettings() {
     const llNotes = document.getElementById("longLearnNotes");
     if (llNotes && typeof data.longLearnNotes === "string") llNotes.value = data.longLearnNotes;
 
+    // Board version (older firmware sent boardRev, or nothing: only V1.0 boards exist)
     const boardRevEl = document.getElementById("BOARD_REV");
-    if (boardRevEl) boardRevEl.textContent = data.boardRev ? `rev ${data.boardRev}` : "--";
+    if (boardRevEl) {
+      boardRevEl.textContent = data.boardVersion ? `V${data.boardVersion}` : (data.boardRev ? `rev ${data.boardRev}` : "V1.0");
+    }
 
     // Per-generation frame blocks (Calibrate tab > Frame blocks)
     renderFrameBlocks(data.frameBlocks);
@@ -517,15 +559,15 @@ async function initStoredSettings() {
     _tcForceMode = data.tcForceMode || false;
     _hazardForceMode = data.hazardForceMode || false;
     _extBtnForceMode = data.extButtonForceMode || false;
-    _haldexGeneration = data.haldexGeneration || 1;
+    _haldexGeneration = data.haldexGeneration; // unknown: blank picker and error note (showGenerationSetting)
     _isStandalone = data.isStandalone || false;
     _useCANifAvailable = data.useCANifAvailable || false;
     _disableController = data.disableController || false;
+    updateGenerationUi(_haldexGeneration);
 
-    // parse speed/throttle/lock array from the ESP
-    speedHeader = data.speedArray;
-    throttleHeader = data.throttleArray;
-    currentLock = data.lockArray;
+    // parse speed/throttle/lock array + PT cells, and the steering curve, from the ESP
+    applyTuneFromSettings(data);
+    applySteeringFromSettings(data);
 
     // parse the mode button
     if (data.mode !== undefined) {
@@ -536,6 +578,264 @@ async function initStoredSettings() {
   }
 
   initApp(); // settings captured, now start filling up the interface
+}
+
+// ---- Generation-dependent UI -------------------------------------------------
+// 250 kbit/s for Volvo P2 (Pre-Facelift), 500 kbit/s for everything else (matches the firmware)
+function canSpeedForGeneration(gen) {
+  return gen === 21 ? 250 : 500;
+}
+
+// Put the saved generation in the picker. A value with no option leaves the box
+// blank with an error note instead of pretending to be Generation 1.
+function showGenerationSetting(gen) {
+  const sel = document.getElementById("haldexGeneration");
+  const note = document.getElementById("genUnknownHint");
+  if (!sel) return;
+  sel.value = String(gen);
+  const known = sel.value === String(gen);
+  if (!known) sel.selectedIndex = -1;
+  if (note) {
+    note.hidden = known;
+    note.textContent = known ? "" : "Haldex generation not set (the controller reports " + gen + "). Pick the generation for this car.";
+  }
+}
+
+// Show or hide everything that depends on the generation.
+function updateGenerationUi(gen) {
+  const show = (id, on) => { const el = document.getElementById(id); if (el) el.style.display = on ? "" : "none"; };
+  show("genVolvoSaabHint", VOLVO_SAAB_GENERATIONS.includes(gen));
+  show("genLandRoverHint", gen === 46);
+  const speed = document.getElementById("canSpeedKbps");
+  if (speed) speed.textContent = canSpeedForGeneration(gen);
+  show("volvoP1Card", gen === 31);
+  show("frameEditP1Hint", gen === 31);
+  // Gen5 lock calibration (BPK ceiling): 0CQ / VAQ only
+  show("gen5CalibrationBlock", gen === 50 || gen === 52);
+  // Drive mode select (MQB Charisma frames): read for the Gen5 VW generations only
+  show("driveModeForceBlock", DRIVE_MODE_GENS.includes(gen));
+  show("driveModeDiagCard", DRIVE_MODE_GENS.includes(gen));
+  if (!SLIP_GENS.includes(gen)) show("wheelSlipCard", false);
+  if (typeof initDashTiles === "function" && appInitialized) initDashTiles(); // tiles this generation can fill
+}
+
+// Live line on the Volvo P1 card: what is being sent and what the module answers
+function updateVolvoP1Live(data) {
+  const line = document.getElementById("volvoP1Live");
+  if (!line) return;
+  const p1 = data.volvoP1;
+  if (!p1) {
+    line.textContent = "Live: --";
+    return;
+  }
+  let answer = "no reply from the module";
+  if (p1.engagementCount !== null && p1.engagementCount !== undefined) {
+    answer = "module engagement " + p1.engagementCount + " of 540";
+    if (typeof p1.status === "number") {
+      // 0x1960000A byte 5: bit 1 set (0x2E) = the module thinks the engine is off
+      const hex = "0x" + p1.status.toString(16).toUpperCase().padStart(2, "0");
+      answer += ", status " + hex + ((p1.status & 0x02) ? " (sees engine off)" : " (sees engine running)");
+    }
+  }
+  const kmh = (v) => (typeof v === "number" ? v.toFixed(1) : "--");
+  line.textContent =
+    "Live: asking " + p1.lockPercent + " % - torque " + p1.torque + ", pedal " + p1.pedal + ", " + p1.rpm + " rpm" +
+    ", front " + kmh(p1.frontKmh) + " / rear " + kmh(p1.rearKmh) + " km/h - " + answer + ".";
+}
+
+// Steering gain taper sliders from /api/settings (page load and after a curve save).
+function applySteerGainSliders(data) {
+  const steerGainSliders = [
+    { range: "steeringGainStartRange", value: "steeringGainStartValue", key: "steeringGainStartDeg" },
+    { range: "steeringGainFullRange",  value: "steeringGainFullValue",  key: "steeringGainFullDeg" },
+    { range: "steeringGainFloorRange", value: "steeringGainFloorValue", key: "steeringGainFloor" },
+  ];
+  steerGainSliders.forEach(({ range, value, key }) => {
+    const rangeElem = document.getElementById(range);
+    const valueElem = document.getElementById(value);
+    if (rangeElem && data[key] !== undefined) {
+      rangeElem.value = data[key];
+      if (valueElem) valueElem.textContent = data[key];
+    }
+  });
+
+  const steerGainEnabledElem = document.getElementById("steeringGainEnabled");
+  if (steerGainEnabledElem) {
+    // steeringScaleEnabled is the V9+ name of the same switch
+    steerGainEnabledElem.checked = (data.steeringGainEnabled ?? data.steeringScaleEnabled) || false;
+    const en = steerGainEnabledElem.checked;
+    steerGainSliders.forEach(({ range }) => {
+      const rangeElem = document.getElementById(range);
+      if (rangeElem) rangeElem.disabled = !en;
+      const container = document.getElementById(range.replace("Range", "Container"));
+      if (container) container.style.opacity = en ? "" : "0.4";
+    });
+  }
+}
+
+// ---- Drive mode select (Settings > Inputs & Triggers) --------------------
+// One row per drive profile (Comfort ... Offroad Individual), each with a drop-down
+// of OpenHaldex modes plus N/A. Profile 0 ("None") is not shown.
+function renderDriveModeTable() {
+  const table = document.getElementById("driveModeForceTable");
+  if (!table) return;
+  table.innerHTML = "";
+  for (let profile = 1; profile < DRIVE_PROFILE_NAMES.length; profile++) {
+    const label = document.createElement("label");
+    label.className = "toggle-label";
+    label.htmlFor = "driveModeForceValue" + profile;
+    label.textContent = DRIVE_PROFILE_NAMES[profile];
+    table.appendChild(label);
+
+    const select = document.createElement("select");
+    select.className = "input-select";
+    select.id = "driveModeForceValue" + profile;
+    select.dataset.profile = profile;
+    const notSet = document.createElement("option");
+    notSet.value = DRIVE_MODE_NOT_SET;
+    notSet.textContent = "N/A";
+    select.appendChild(notSet);
+    for (let mode = 0; mode < MODE_NAMES.length; mode++) {
+      const option = document.createElement("option");
+      option.value = mode;
+      option.textContent = MODE_NAMES[mode];
+      select.appendChild(option);
+    }
+    let value = _driveModeForceValues[profile];
+    if (value === undefined || value >= MODE_NAMES.length) value = DRIVE_MODE_NOT_SET;
+    select.value = value;
+    select.addEventListener("change", saveDriveModeTable);
+    table.appendChild(select);
+  }
+}
+
+// A drive mode drop-down changed: send the whole table (12 numbers)
+async function saveDriveModeTable(event) {
+  const select = event.target;
+  const profile = parseInt(select.dataset.profile, 10);
+  const newValues = _driveModeForceValues.slice();
+  while (newValues.length < DRIVE_PROFILE_NAMES.length) newValues.push(DRIVE_MODE_NOT_SET);
+  newValues[profile] = parseInt(select.value, 10);
+  if (await saveSetting("driveModeForceValues", newValues)) {
+    _driveModeForceValues = newValues;
+  } else {
+    renderDriveModeTable(); // put the drop-down back to what the controller holds
+  }
+}
+
+function driveProfileName(profile) {
+  const name = DRIVE_PROFILE_NAMES[profile];
+  return name === undefined ? "Profile " + profile : name;
+}
+
+// "Normal (2)" for a requested / actual Charisma mode number, "--" when there is none
+function charismaModeText(mode) {
+  if (mode === undefined || mode === null) return "--";
+  return (CHARISMA_MODE_NAMES[mode] ?? "Mode") + " (" + mode + ")";
+}
+
+// The mode + status the Haldex (Gen5, Allrad_03 byte 3) or VAQ (Gen52, Quersperre_03
+// byte 3) reports back to the gateway, or null for other generations / no data.
+function decodeCharismaReply(stateByte, gen) {
+  if (stateByte === undefined || stateByte === null) return null;
+  const value = Number(stateByte);
+  if (gen === 50) return { mode: value & 0x0F, status: (value >> 4) & 0x03 };
+  if (gen === 52) return { mode: (value >> 1) & 0x0F, status: (value >> 5) & 0x03 };
+  return null;
+}
+
+// Diagnostics > Drive Mode card, from /api/dashboard
+function updateDriveModeDiag(data) {
+  const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+  const drive = data.driveMode;
+  if (!drive) {
+    ["diagDriveProfile", "diagDriveSource", "diagDriveHaldexRequest", "diagDriveVaqRequest",
+      "diagDriveHaldexReport", "diagDriveForcing"].forEach((id) => set(id, "--"));
+    return;
+  }
+  set("diagDriveProfile", drive.seen ? driveProfileName(drive.profile) + " (" + drive.profile + ")" : "Not seen");
+  let source = "--";
+  if (drive.seen && drive.source === 7) source = "Charisma_07 (0x3E8)";
+  else if (drive.seen && drive.source === 1) source = "Charisma_01 (0x385) engine request";
+  set("diagDriveSource", source);
+  set("diagDriveHaldexRequest", charismaModeText(drive.haldexRequest));
+  set("diagDriveVaqRequest", charismaModeText(drive.vaqRequest));
+  const report = decodeCharismaReply(data.haldexState, _haldexGeneration);
+  set("diagDriveHaldexReport", report ? charismaModeText(report.mode) + ", " + CHARISMA_STATUS_NAMES[report.status] : "--");
+  let forcing = "Off";
+  if (_driveModeForce) forcing = drive.forcing >= 0 ? (MODE_NAMES[drive.forcing] ?? "Unknown") : "No (N/A)";
+  set("diagDriveForcing", forcing);
+}
+
+// ---- Haldex health and lock gate ---------------------------------------
+// One reason from the dashboard's lockGateReasons list, in plain words.
+function lockGateReasonText(reason) {
+  const limit = (sliderId, unit) => {
+    const slider = document.getElementById(sliderId);
+    return slider && slider.value !== "" ? " (" + slider.value + unit + ")" : "";
+  };
+  if (reason === "throttle") return "throttle is below \"Disable under throttle\"" + limit("disableThrottleRange", "%");
+  if (reason === "underSpeed") return "speed is below \"Disable under speed\"" + limit("disengageUnderSpeedRange", " km/h");
+  if (reason === "aboveSpeed") return "speed is above \"Disable above speed\"" + limit("disengageAboveSpeedRange", " km/h");
+  if (reason === "handbrake") return "the handbrake is on (Follow Handbrake)";
+  if (reason === "abs") return "the ABS is braking (Follow ABS)";
+  return reason; // a reason this page does not know yet: show it as sent
+}
+
+// Under the Haldex Engagement gauge, say which setting is holding lock at 0%.
+function updateLockGateHint(data) {
+  const hint = document.getElementById("lockGateHint");
+  if (!hint) return;
+  const reasons = Array.isArray(data.lockGateReasons) ? data.lockGateReasons : [];
+  if (!data.lockGated || reasons.length === 0) {
+    hint.hidden = true;
+    hint.textContent = "";
+    return;
+  }
+  let message = "Lock is held at 0% because " + reasons.map(lockGateReasonText).join(" and ") + ".";
+  if (reasons.some((r) => r === "throttle" || r === "underSpeed" || r === "aboveSpeed")) {
+    message += " Set that limit to 0 on the Basic tab to turn the cut-off off.";
+  }
+  hint.textContent = message;
+  hint.hidden = false;
+}
+
+// The Haldex's own warnings, named in plain words.
+function haldexWarningText(warning) {
+  const names = {
+    fault: "the Haldex reports a fault (clutch, pump or valve)",
+    plausibility: "the Haldex reports a signal plausibility fault",
+    overTemp: "over-temperature protection is active: the Haldex is pulling the clutch back to cool down",
+    limp: "the Haldex is in limp mode",
+    lamp: "the Haldex is asking for the AWD warning lamp",
+    tempSensor: "the Haldex temperature sensor has failed",
+    faultStored: "a fault is stored in the Haldex (read it under Diag > Fault Codes)",
+  };
+  return names[warning] || warning;
+}
+
+// Show or hide the Haldex Warning card on the dashboard.
+function updateHaldexWarnings(data) {
+  const card = document.getElementById("haldexWarningCard");
+  const text = document.getElementById("haldexWarningText");
+  if (!card || !text) return;
+  const warnings = Array.isArray(data.haldexWarnings) ? data.haldexWarnings : [];
+  if (warnings.length === 0) {
+    card.hidden = true;
+    text.textContent = "";
+    return;
+  }
+  let message = warnings.map(haldexWarningText).join("; ") + ".";
+  if (data.haldexTempC !== null && data.haldexTempC !== undefined) message += " Haldex temperature " + data.haldexTempC + " C.";
+  text.textContent = message.charAt(0).toUpperCase() + message.slice(1);
+  card.hidden = false;
+}
+
+// One health bit as On / Off, or "--" when there is no data or this
+// generation's feedback carries no health bits we know.
+function healthOnOff(value, supported) {
+  if (supported === false || value === undefined || value === null) return "--";
+  return value ? "On" : "Off";
 }
 
 // refresh ongoing data
@@ -620,19 +920,12 @@ async function refreshStatus() {
     document.getElementById("steeringAngle").textContent = displayValue(data.steeringAngle);
     document.getElementById("steeringGainNow").textContent = displayValue(data.steeringGainNow);
     document.getElementById("throttleBar").style.width = `${data.throttle ?? 0}%`;
+    document.getElementById("coolantTemp").textContent = displayValue(data.coolantTemp);
+    document.getElementById("oilTemp").textContent = displayValue(data.oilTemp);
+    document.getElementById("haldexTempC").textContent = displayValue(data.haldexTempC);
 
-    document.getElementById("lockTarget").textContent = displayValue(
-      data.lockTarget,
-    );
-    document.getElementById("lockActual").textContent = displayValue(
-      data.lockActual,
-    );
-    updateEngagementGauge(data.lockTarget ?? null, data.lockActual ?? null);
-
-    // Feed the rolling lock-response strip chart from the same poll.
-    const traceNow = Date.now();
-    pushLockSample(data.lockTarget, data.lockActual, traceNow);
-    renderLockTrace(traceNow);
+    showLockFigures(data);
+    updateLockGateHint(data); // why lock is held at 0%, if it is
 
     // Glance card: reported engagement + clutch values, and the status chips
     // (chips light when the ECU reports the flag active, grey out on no data).
@@ -644,6 +937,15 @@ async function refreshStatus() {
     setChip("chipSpeedLimit", data.speedLimit);
     setChip("chipClutch1", data.clutch1Report);
     setChip("chipClutch2", data.clutch2Report);
+    // Health bits: generations whose feedback bits are not known show "--" (healthSupported false).
+    [["limpMode", "chipLimpMode"], ["awdWarning", "chipAwdWarning"],
+      ["tempSensorFault", "chipTempSensorFault"], ["faultStored", "chipFaultStored"]].forEach(([key, chipId]) => {
+      const el = document.getElementById(key);
+      if (el) el.textContent = healthOnOff(data[key], data.healthSupported);
+      setChip(chipId, data.healthSupported === false ? null : data[key]);
+    });
+    updateHaldexWarnings(data);
+    updateVolvoP1Live(data);
 
     if (data.mode !== undefined) {
       // Hold the user's just-picked mode until the device echoes it (or the
@@ -663,6 +965,7 @@ async function refreshStatus() {
     const chassisOk = data.chassisCAN;
     const haldexOk = data.haldexCAN;
     canStatus.textContent = `CAN C:${chassisOk ? "✓" : "✗"} H:${haldexOk ? "✓" : "✗"}`;
+    canStatus.title = `Chassis CAN ${chassisOk ? "OK" : "no frames"}, Haldex CAN ${haldexOk ? "OK" : "no frames"}`;
 
     document.getElementById("diagChassisCAN").textContent = chassisOk
       ? "✓ Healthy"
@@ -699,6 +1002,7 @@ async function refreshStatus() {
     document.getElementById("diagHandbrakeFromCAN").textContent = displayOnOff(
       data.handbrakeFromCAN,
     );
+    document.getElementById("diagAbsBraking").textContent = displayOnOff(data.absBraking);
     document.getElementById("diagCpuUsage").textContent = displayValue(
       data.cpuUsage,
     );
@@ -709,9 +1013,10 @@ async function refreshStatus() {
     document.getElementById("haldexState").textContent =
       data.haldexState === undefined || data.haldexState === null
         ? "--"
-        : hex2bin(data.haldexState);
+        : byteToBinary(data.haldexState);
 
     updateBannerSubtitle(data);
+    updateDriveModeDiag(data);
     // Gen50 (0CQ/MQB): state byte is Allrad_03 byte 3 (Charisma) - use gen=50 legend.
     // Gen51 (0AY) and all PQ gens (1/2/4): state byte is Allrad_1 byte 0 (PQ fault flags) - use gen-specific PQ legend.
     const legendGen = _haldexGeneration;
@@ -750,8 +1055,12 @@ async function refreshStatus() {
       document.getElementById("udsCoolingFinTemp").textContent = uds.coolingFinTemp?.toFixed(1) ?? "--";
       document.getElementById("udsClutchCurrent").textContent = uds.clutchCurrent?.toFixed(3) ?? "--";
       document.getElementById("udsClutchPWM").textContent = displayValue(uds.clutchPWM);
-      document.getElementById("udsClutchVoltage").textContent = uds.clutchVoltage?.toFixed(3) ?? "--";
-      document.getElementById("udsBlockagePct").textContent = displayValue(uds.blockagePct);
+      document.getElementById("udsClutchVoltage").textContent = uds.clutchVoltage?.toFixed(1) ?? "--";
+      document.getElementById("udsClutchTorquePct").textContent = uds.clutchTorquePct?.toFixed(0) ?? "--";
+      // no axle speed difference on the VAQ (absent from the reply)
+      const axleTile = document.getElementById("udsAxleSpeedDiffTile");
+      if (axleTile) axleTile.style.display = uds.axleSpeedDiff === undefined ? "none" : "";
+      document.getElementById("udsAxleSpeedDiff").textContent = uds.axleSpeedDiff?.toFixed(1) ?? "--";
     } else {
       // UDS-sourced glance tiles stay in the grid when the poller is off; blank
       // them back to "--" rather than leaving a stale reading on screen.
@@ -779,8 +1088,23 @@ async function refreshStatus() {
   }
 }
 
-function hex2bin(hex) {
-  return ("00000000" + parseInt(hex, 16).toString(2)).substr(-8);
+// "00010010" for the state byte. The firmware sends it as a plain number (18), not
+// hex text: reading it as hex ("18" -> 0x18) showed the wrong bits before V10.00.1.
+function byteToBinary(value) {
+  return ("00000000" + (Number(value) & 0xFF).toString(2)).slice(-8);
+}
+
+// Target / actual lock, the gauge and the lock trace. Shared by the full
+// dashboard poll and the fast /api/live poll.
+function showLockFigures(data) {
+  const shown = (v) => (v ?? "--");
+  // Expert PT area: the car's own strategy has the Haldex
+  document.getElementById("lockTarget").textContent = data.expertPT ? "PT " + shown(data.lockTarget) : shown(data.lockTarget);
+  document.getElementById("lockActual").textContent = shown(data.lockActual);
+  updateEngagementGauge(data.lockTarget ?? null, data.lockActual ?? null);
+  const traceNow = Date.now();
+  pushLockSample(data.lockTarget, data.lockActual, traceNow);
+  renderLockTrace(traceNow);
 }
 
 // Keep the hero mode pill reading the live base mode plus any active force
@@ -803,6 +1127,13 @@ function updateBannerSubtitle(data) {
   if (_hazardForceMode && data.hazardActive === true)     active.push({ trig: "Hazard", fmv: _hazardForceModeValue });
   if (_extBtnForceMode && data.extButtonActive === true)  active.push({ trig: "Ext",    fmv: _extBtnForceModeValue });
 
+  // The drive mode select comes after the three triggers; the firmware works
+  // out which mode the profile forces, this only labels it.
+  const drive = data.driveMode;
+  if (_driveModeForce && drive && drive.seen && drive.forcing !== undefined && drive.forcing >= 0) {
+    active.push({ trig: driveProfileName(drive.profile), fmv: drive.forcing });
+  }
+
   if (active.length) {
     const parts = active.map((a) => `${MODE_NAMES[a.fmv] ?? "Unknown"} (${a.trig})`);
     text += ` · Force: ${parts.join(", ")}`;
@@ -811,11 +1142,12 @@ function updateBannerSubtitle(data) {
 }
 
 // Render a bit-by-bit legend for the Haldex state byte, generation-aware.
-function renderHaldexStateLegend(rawHex, gen) {
+// stateByte is a plain number from /api/dashboard (not hex text).
+function renderHaldexStateLegend(stateByte, gen) {
   const el = document.getElementById("haldexStateLegend");
   if (!el) return;
-  if (rawHex === undefined || rawHex === null) { el.innerHTML = ""; return; }
-  const val = parseInt(rawHex, 16);
+  if (stateByte === undefined || stateByte === null) { el.innerHTML = ""; return; }
+  const val = Number(stateByte);
 
   if (gen === 1 || gen === 2 || gen === 4 || gen === 51) {
     // PQ (Gen 1/2/4): Allrad_1 byte 0 - fault/status flags
@@ -837,16 +1169,55 @@ function renderHaldexStateLegend(rawHex, gen) {
     html += `</table>`;
     el.innerHTML = html;
   } else if (gen === 50 || gen === 52) {
-    // MQB (Gen 5): Allrad_03 byte 3 = ALR_Charisma_FahrPr / ALR_Charisma_Status
-    const prog = val & 0x0F;
-    const flags = (val >> 4) & 0x0F;
+    // MQB drive mode reply (K-matrix):
+    //   Gen5 Allrad_03 byte 3:    bits 0-3 ALR_Charisma_FahrPr, bits 4-5 ALR_Charisma_Status
+    //   VAQ Quersperre_03 byte 3: bit 0 Sendestatus, bits 1-4 VAQ_Charisma_FahrPr, bits 5-6 Status
+    const reply = decodeCharismaReply(val, gen);
+    const modeBits = gen === 52 ? "bits 1-4" : "bits 0-3";
+    const statusBits = gen === 52 ? "bits 5-6" : "bits 4-5";
     el.innerHTML =
       `<table><tr><th>Field</th><th>Value</th></tr>` +
-      `<tr><td>Driving Programme (bits 0-3)</td><td>${prog}</td></tr>` +
-      `<tr><td>Status Flags (bits 4-7)</td><td>0x${flags.toString(16).toUpperCase()}</td></tr>` +
-      `</table><p style="margin:4px 0 0;">Note: bit 4-5 of byte 1 = longitudinal lock state (0=open, 1=partial, 2=closed) - separate from this byte.</p>`;
+      `<tr><td>Drive Mode (${modeBits})</td><td>${charismaModeText(reply.mode)}</td></tr>` +
+      `<tr><td>Status (${statusBits})</td><td>${CHARISMA_STATUS_NAMES[reply.status]} (${reply.status})</td></tr>` +
+      `</table><p style="margin:4px 0 0;">The mode the unit is running for the car's drive mode select. See Diag &gt; Drive Mode.</p>`;
   } else if (gen === 41) {
     el.innerHTML = `<em>Gen 4.1: dedicated status variables used - see Gen41 card above.</em>`;
+  } else if (gen === 53) {
+    // Volvo Gen5 SPC: 0x126 byte 3, bits 3-4 = unit status (OEM code)
+    const status = (val >> 3) & 0x03;
+    const statusText = ["Normal", "Fault / torque inhibited", "Special state (meaning unknown)", "Unknown"][status];
+    el.innerHTML =
+      `<table><tr><th>Field</th><th>Value</th></tr>` +
+      `<tr><td>Status (byte 3 bits 3-4)</td><td>${statusText} (${status})</td></tr></table>`;
+  } else if (gen === 31) {
+    // Volvo P1: 0x1960000A byte 5 = status, from the V50 T5 AWD logs
+    let statusText = "Not seen in the logs yet";
+    if (val === 0x2e) statusText = "Ignition on, engine off";
+    if (val === 0x2c || val === 0x3c) statusText = "Engine running (bit 4 meaning not known yet)";
+    el.innerHTML =
+      `<table><tr><th>Field</th><th>Value</th></tr>` +
+      `<tr><td>Status (byte 5)</td><td>${statusText}</td></tr></table>`;
+  } else if (gen === 45) {
+    // Ford Kuga: 0x260 byte 1, from the AWD module's own firmware
+    const st = (val >> 6) & 0x03;
+    const stText = ["Active", "Released for ABS / ESP", "No demand / engine not running / test override", "Fault (monitor)"][st];
+    el.innerHTML =
+      `<table><tr><th>Field</th><th>Value</th></tr>` +
+      `<tr><td>Status (byte 1 bits 6-7)</td><td>${stText}</td></tr>` +
+      `<tr><td>ABS torque ceiling (bit 2)</td><td>${(val & 0x04) ? "On" : "Off"}</td></tr></table>`;
+  } else if (gen === 46) {
+    // Land Rover FL2 / Evoque: 0x310 / 0x301 byte 6 bits 5-7 = status. Untested on a car.
+    const st = (val >> 5) & 0x07;
+    const stText = [
+      "Active", "ABS / DSC open or ramp-down", "Not ready (engine not running / inhibit)", "Fault",
+      "Temperature limit", "Limit flag (temperature / monitor)", "ABS / DSC full lock", "Unknown (7)",
+    ][st];
+    el.innerHTML =
+      `<table><tr><th>Field</th><th>Value</th></tr>` +
+      `<tr><td>Status (byte 6 bits 5-7)</td><td>${stText} (${st})</td></tr>` +
+      `</table><p style="margin:4px 0 0;">Engagement is the torque the unit commands, not a measurement: this unit puts no pressure on CAN.</p>`;
+  } else if (VOLVO_SAAB_GENERATIONS.includes(gen)) {
+    el.innerHTML = `<em>Volvo / SAAB: byte 0 of the Haldex reply, shown raw. Its bits are not decoded yet.</em>`;
   } else {
     el.innerHTML = "";
   }
@@ -863,10 +1234,12 @@ async function saveLockTable() {
         speedArray: speedHeader,
         throttleArray: throttleHeader,
         lockArray: currentLock.map((r) => r),
+        lockPT: currentPT.map((r) => r),
       }),
     });
 
     if (response.ok) {
+      rememberSavedTune();
       showNotification("Map Saved");
     } else {
       showNotification("Failed to Save", "error");
@@ -1222,20 +1595,6 @@ function initNavigation() {
 
   initGeometry();
 
-  // ESP_14 Min-band launch-PWM floor. Same rationale as the BPK slider: update
-  // the label live while dragging, only save on release so the car isn't streamed
-  // calibration changes mid-drag.
-  const esp14FloorRange = document.getElementById("esp14MinFloorRange");
-  const esp14FloorValue = document.getElementById("esp14MinFloorValue");
-  if (esp14FloorRange) {
-    esp14FloorRange.addEventListener("input", () => {
-      if (esp14FloorValue) esp14FloorValue.textContent = esp14FloorRange.value;
-    });
-    esp14FloorRange.addEventListener("change", () => {
-      saveSetting("esp14MinFloorPct", parseInt(esp14FloorRange.value));
-    });
-  }
-
   // Lock response ramp sliders (display update only - save handled in initSettings)
   const lockReleaseRange = document.getElementById("lockReleaseRampRange");
   const lockReleaseVal   = document.getElementById("lockReleaseRampValue");
@@ -1283,13 +1642,23 @@ function initDashboard() {
   // A generation token gates the loop: bumping it stops the current loop (its
   // post-await check fails) so visibility changes can't leave two loops running.
   let pollGeneration = 0;
+  let lastFullPoll = 0;
 
+  // Live Data Refresh (tile customizer): when a fast rate is picked, the
+  // small /api/live reply (live tiles + lock) fills the gaps between full
+  // /api/dashboard polls, which still run about twice a second.
   async function pollLoop(myGen) {
     while (myGen === pollGeneration && !document.hidden) {
       const started = Date.now();
-      await refreshStatus(); // resolves when the poll settles (success, miss, or timeout)
+      const liveMs = liveRefreshMs();
+      if (liveMs > 0 && started - lastFullPoll < FULL_POLL_EVERY_MS) {
+        await refreshLiveData();
+      } else {
+        lastFullPoll = started;
+        await refreshStatus(); // resolves when the poll settles (success, miss, or timeout)
+      }
       if (myGen !== pollGeneration || document.hidden) return; // superseded or backgrounded
-      const gap = POLL_MIN_GAP_MS - (Date.now() - started);
+      const gap = (liveMs > 0 ? liveMs : POLL_MIN_GAP_MS) - (Date.now() - started);
       if (gap > 0) await new Promise((resolve) => setTimeout(resolve, gap));
     }
   }
@@ -1305,6 +1674,61 @@ function initDashboard() {
       pollLoop(++pollGeneration); // fresh loop; any stale one exits on the token
     }
   });
+}
+
+// ---- Live Data Refresh -------------------------------------------------
+// Saved in this browser. 0 = only the full dashboard poll (Edge default).
+const LIVE_REFRESH_KEY = "ohEdgeLiveRefreshMs";
+const LIVE_REFRESH_CHOICES = [0, 250, 200, 100];
+const FULL_POLL_EVERY_MS = 500; // the full poll still runs this often in fast mode
+
+function liveRefreshMs() {
+  try {
+    const v = parseInt(localStorage.getItem(LIVE_REFRESH_KEY), 10);
+    return LIVE_REFRESH_CHOICES.includes(v) ? v : 0;
+  } catch (e) {
+    return 0; // storage blocked
+  }
+}
+
+function initLiveRefreshSelect() {
+  const sel = document.getElementById("optLiveRefresh");
+  if (!sel) return;
+  sel.value = String(liveRefreshMs());
+  sel.addEventListener("change", () => {
+    try { localStorage.setItem(LIVE_REFRESH_KEY, sel.value); } catch (e) { /* not saved */ }
+  });
+}
+
+// One fast poll: speed, throttle, rpm, boost, engine temps and the lock.
+async function refreshLiveData() {
+  if (refreshLiveData._inFlight) return;
+  refreshLiveData._inFlight = true;
+  const ctrl = new AbortController();
+  const pollTimeout = setTimeout(() => ctrl.abort(), POLL_TIMEOUT_MS);
+  try {
+    const data = await fetchJson("/api/live", { signal: ctrl.signal });
+    if (!data) return; // a missed fast poll is not counted: the full poll owns the link state
+    const shown = (v) => (v ?? "--");
+    ["speed", "throttle", "rpm", "boost", "coolantTemp", "oilTemp"].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el && id in data) el.textContent = shown(data[id]);
+    });
+    const bar = document.getElementById("throttleBar");
+    if (bar && "throttle" in data) bar.style.width = `${data.throttle ?? 0}%`;
+    showLockFigures(data);
+    refreshTrace(data); // move the Expert map highlight too
+    if (lastDashData) {
+      lastDashData.speed = data.speed;
+      lastDashData.throttle = data.throttle;
+      updateChartMarker();
+    }
+  } catch (error) {
+    console.log("Live data failed: " + error.message);
+  } finally {
+    clearTimeout(pollTimeout);
+    refreshLiveData._inFlight = false;
+  }
 }
 
 // Short vibration on tap where the browser allows it - purely tactile feedback.
@@ -1413,16 +1837,31 @@ function initModeButtons() {
 // initialise settings with immediate save on change
 function initSettings() {
   // Selects (dropdown menus)
-  const selectIds = ["haldexGeneration", "tcForceModeValue", "hazardForceModeValue", "extBtnForceModeValue", "forceModesPriority"];
+  const selectIds = ["haldexGeneration", "tcForceModeValue", "hazardForceModeValue", "extBtnForceModeValue", "forceModesPriority", "canRelay"];
   selectIds.forEach((id) => {
     const elem = document.getElementById(id);
     if (elem) {
       elem.addEventListener("change", async () => {
-        await saveSetting(id, parseInt(elem.value));
+        const saved = await saveSetting(id, parseInt(elem.value));
         // A new generation changes which frame blocks can be edited.
         if (id === "haldexGeneration") {
+          if (!saved) {
+            showGenerationSetting(_haldexGeneration); // refused (e.g. Long Learn running): show what is set
+            return;
+          }
           _haldexGeneration = parseInt(elem.value);
+          showGenerationSetting(_haldexGeneration);
+          updateGenerationUi(_haldexGeneration);
+          // Volvo P2 (Pre-Facelift) needs 250 kbit/s: the controller saves and
+          // restarts about 2 s after the change, so say so and reload once it is back.
+          if (canSpeedForGeneration(_haldexGeneration) !== _canSpeedKbps) {
+            showNotification("CAN bus speed changing to " + canSpeedForGeneration(_haldexGeneration) + " kbit/s - controller restarting");
+            setTimeout(() => location.reload(), 10000);
+          }
           refreshFrameBlocks();
+          // untouched vehicle geometry follows the generation (firmware): show the new figures
+          fetchJson("/api/settings").then((data) => { if (data) populateGeometry(data); });
+          fetchJson("/api/dtc").then((data) => dtcRender(data));
           maybeOfferSleepSetup(_haldexGeneration, true); // picking Gen5 always asks again
         }
       });
@@ -1443,8 +1882,10 @@ function initSettings() {
   rangeSliders.forEach(({ element, key, parse }) => {
     const elem = document.getElementById(element);
     if (elem) {
-      elem.addEventListener("input", () => {
-        saveSetting(key, (parse || parseInt)(elem.value));
+      elem.addEventListener("input", async () => {
+        const ok = await saveSetting(key, (parse || parseInt)(elem.value));
+        // the controller rebuilds the steering curve from the sliders: redraw it
+        if (ok && key.startsWith("steeringGain")) reloadSteeringCurveSoon();
       });
     }
   });
@@ -1462,12 +1903,17 @@ function initSettings() {
     disableController: (v) => { _disableController = v; },
     isStandalone:      (v) => { _isStandalone = v; },
     useCANifAvailable: (v) => { _useCANifAvailable = v; },
+    driveModeForce:    (v) => { _driveModeForce = v; },
   };
 
   // High-consequence toggles get a confirm when switched INTO their disruptive
   // state, so a stray tap (or a scroll that slips past guardScrollTaps) can't
   // silently take the car out of active control. Turning them back off is the
   // recovery action and needs no confirm.
+  // Turning these off takes a safety layer away, so confirm that direction.
+  const confirmOnDisable = {
+    followABS: "Turn Follow ABS off? The lock request will then overrule the ABS: the clutch stays closed while the ABS is braking.",
+  };
   const confirmOnEnable = {
     dangerZoneEnabled: "Enable Danger Zone? A full 50:50 request will demand maximum clutch duty: much higher pump load and current draw, and the Returned % will read lower.",
     disableController: "Disable the Haldex controller? The unit stops modifying CAN frames and the car reverts to stock behaviour.",
@@ -1481,10 +1927,12 @@ function initSettings() {
     "useCANifAvailable",
     "tcForceMode",
     "hazardForceMode",
+    "driveModeForce",
     "followBrake",
     "invertBrake",
     "followHandbrake",
     "invertHandbrake",
+    "followABS",
     "broadcastOpenHaldexOverCAN",
     "disableOnboardButton",
     "disableExternalButton",
@@ -1507,8 +1955,18 @@ function initSettings() {
           elem.checked = false; // user backed out - revert without saving
           return;
         }
+        if (confirmOnDisable[id] && !elem.checked && !confirm(confirmOnDisable[id])) {
+          elem.checked = true; // user backed out - revert without saving
+          return;
+        }
         if (checkboxCacheMap[id]) checkboxCacheMap[id](elem.checked);
-        await saveSetting(id, elem.checked);
+        const saved = await saveSetting(id, elem.checked);
+        if (!saved) {
+          // refused (e.g. Standalone while Long Learn runs): show what the controller has
+          const now = await fetchJson("/api/settings");
+          elem.checked = now && typeof now[id] === "boolean" ? now[id] : !elem.checked;
+          if (checkboxCacheMap[id]) checkboxCacheMap[id](elem.checked);
+        }
         if (id === "isStandalone") refreshFrameBlocks(); // standalone has no editable passthrough frames
       });
     }
@@ -1688,7 +2146,7 @@ function buildMapGrid() {
       // handled by initTuneSelection() via pointer events on the grid so a single
       // tap opens the editor while a drag selects a block of cells.
 
-      updateCellColor(cell, currentLock[throttle][speed]); // update the colour (low/medium/high)
+      paintLockCell(cell, throttle, speed); // number + colour, or the dark PT shade
 
       mapGrid.appendChild(cell);
     }
@@ -1709,11 +2167,16 @@ function initExpertEditor() {
   const selSetValue = document.getElementById("selSetValue");
   const selSmooth = document.getElementById("selSmooth");
   const selClear = document.getElementById("selClear");
+  const selTogglePT = document.getElementById("selTogglePT");
   if (selSetValue) selSetValue.addEventListener("click", openEditSelection);
   if (selSmooth) selSmooth.addEventListener("click", smoothSelection);
   if (selClear) selClear.addEventListener("click", clearSelection);
+  if (selTogglePT) selTogglePT.addEventListener("click", toggleSelectionPT);
+  const restoreSavedMapBtn = document.getElementById("restoreSavedMap");
+  if (restoreSavedMapBtn) restoreSavedMapBtn.addEventListener("click", restoreSavedTune);
 
   initMapManager(); // presets, saved slots, import/export
+  initTuneChartDrag(); // hold a surface point, slide up / down, release to set
 }
 
 // ---- Expert editor: drag-select, block edit, smooth, chart dots ------------
@@ -1811,7 +2274,7 @@ function updateSelectionMarkers() {
   selectedCells.forEach((k) => {
     const [r, c] = k.split(",").map(Number);
     if (!currentLock[r]) return;
-    const p = tuneProject(c, r, currentLock[r][c]);
+    const p = tuneProject(c, r, lockHeight(r, c));
     out += `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="3.2" fill="#38bdf8" stroke="#fff" stroke-width="1.2"/>`;
   });
   g.innerHTML = out;
@@ -1866,6 +2329,8 @@ function initTuneSelection() {
     if (!rc) return; // axis-header cells keep their own click handler
     if (selectMode) {
       toggleCell(rc);
+    } else if (currentPT[rc.r] && currentPT[rc.r][rc.c]) {
+      showNotification("PT cell (" + currentLock[rc.r][rc.c] + "% kept) - select it and press PT to bring the number back");
     } else {
       const cell = cellForRC(rc.r, rc.c);
       if (cell) openEditValue(cell);
@@ -2008,12 +2473,10 @@ function smoothSelection() {
     const v = Math.round(Math.max(0, Math.min(100, sum / n)));
     currentLock[r][c] = v;
     const cell = cellForRC(r, c);
-    if (cell) {
-      cell.textContent = String(v);
-      updateCellColor(cell, v);
-    }
+    if (cell) paintLockCell(cell, r, c);
   });
   drawTuneChart();
+  updateUnsaved();
 }
 
 // find array position from a value
@@ -2085,9 +2548,11 @@ function openEditValue(cell) {
 
   if (cell.getAttribute("lock") === "true") {
     modalTitle.textContent = "Edit Lock %";
+    input.value = currentLock[Number(cell.getAttribute("throttle"))][Number(cell.getAttribute("speed"))];
+  } else {
+    input.value = cell.textContent;
   }
 
-  input.value = cell.textContent;
   input.focus();
   input.select();
 
@@ -2113,13 +2578,11 @@ function confirmEdit() {
       if (!currentLock[r]) return;
       currentLock[r][c] = value;
       const cell = cellForRC(r, c);
-      if (cell) {
-        cell.textContent = String(value);
-        updateCellColor(cell, value);
-      }
+      if (cell) paintLockCell(cell, r, c);
     });
     cancelEdit();
     drawTuneChart();
+    updateUnsaved();
     return;
   }
 
@@ -2154,12 +2617,14 @@ function confirmEdit() {
       return;
     }
     currentLock[throttlePos][speedPos] = Number(value);
-    updateCellColor(currentEditCell, value);
+    paintLockCell(currentEditCell, throttlePos, speedPos);
+  } else {
+    currentEditCell.textContent = value;
   }
 
-  currentEditCell.textContent = value;
   cancelEdit();
   drawTuneChart(); // keep the surface in sync with the edited cell/axis
+  updateUnsaved();
 }
 // end tune edit
 
@@ -2169,19 +2634,21 @@ function restoreDefaults() {
   if (!confirm("Replace the current editor tune with the factory default map? Your edits are lost unless already applied or saved to a slot.")) {
     return;
   }
-  applyMapToEditor(defaultSpeedHeader, defaultThrottleHeader, defaultLock);
+  applyMapToEditor(defaultSpeedHeader, defaultThrottleHeader, defaultLock, blankPT()); // defaults have no PT cells
 }
 
-// Load a map (axes + lock table) into the editor: repaint the grid, drop any
-// selection, and redraw the 3D surface. This does NOT push to the ESP - the
-// device holds one tune, committed only when the user hits Apply.
-function applyMapToEditor(speed, throttle, lock) {
+// Load a map (axes + lock table + PT cells) into the editor: repaint the grid,
+// drop any selection, and redraw the 3D surface. This does NOT push to the ESP -
+// the device holds one tune, committed only when the user hits Apply.
+function applyMapToEditor(speed, throttle, lock, pt) {
   speedHeader = speed.slice();
   throttleHeader = throttle.slice();
   currentLock = lock.map((r) => r.slice());
+  currentPT = normalisePT(pt);
   buildMapGrid();
   clearSelection();
   drawTuneChart();
+  updateUnsaved();
 }
 
 // ---- Map library: on-device saved slots ------------------------------------
@@ -2287,7 +2754,7 @@ async function loadSelectedMap() {
     showNotification("Stored map is invalid", "error");
     return;
   }
-  applyMapToEditor(m.speed, m.throttle, m.lock);
+  applyMapToEditor(m.speed, m.throttle, m.lock, data.lockPT); // a slot without PT cells loads none
   showNotification(`Loaded "${data.name}" - hit Apply to keep it`);
 }
 
@@ -2332,6 +2799,7 @@ async function saveMapAs() {
       speedArray: speedHeader,
       throttleArray: throttleHeader,
       lockArray: currentLock.map((r) => r),
+      lockPT: currentPT.map((r) => r), // the slot keeps the PT cells (maps-pt contract)
     }),
   });
   if (res && res.ok) {
@@ -2388,20 +2856,30 @@ function initMapManager() {
 const DASH_TILE_KEY = "ohEdgeDashTiles";
 
 // id -> label, in grid order. Keep in sync with the data-signal attributes in
-// index.html's glance grid.
+// index.html's glance grid. "gens" = the generations that can fill the tile;
+// no list = every generation. Tiles a generation can't fill are hidden and not offered.
+const UDS_GENS = [50, 51, 52];          // UDS live data (Gen5 family)
+const ENGINE_TEMP_GENS = [1, 2, 4, 50, 51, 52]; // PQ Motor_2 / Kombi_2, MQB Motor_07
+const STEER_SCALE_GENS = [2, 4, 50, 52]; // the steering lock scale runs here
+const NO_STEER_GENS = [21, 3, 41, 42, 44, 46, 53]; // no steering-angle decode
 const DASH_SIGNALS = [
-  { id: "udsClutchTemp", label: "Clutch Temp" },
-  { id: "udsModuleTemp", label: "Module Temp" },
-  { id: "udsCoolingFinTemp", label: "Cooling Fin" },
+  { id: "udsClutchTemp", label: "Module Temp 2", gens: UDS_GENS },
+  { id: "udsModuleTemp", label: "Module Temp 1", gens: UDS_GENS },
+  { id: "udsCoolingFinTemp", label: "Fin Temp", gens: UDS_GENS },
   { id: "speed", label: "Speed" },
   { id: "throttle", label: "Throttle" },
   { id: "rpm", label: "RPM" },
   { id: "boost", label: "Boost" },
+  { id: "coolantTemp", label: "Coolant Temp", gens: ENGINE_TEMP_GENS },
+  { id: "oilTemp", label: "Oil Temp", gens: ENGINE_TEMP_GENS },
+  { id: "haldexTempC", label: "Haldex Temp" },
   { id: "haldexEngagement", label: "Reported lock" },
-  { id: "udsClutchPWM", label: "Clutch PWM" },
-  { id: "steeringAngle", label: "Steering" },
-  { id: "steeringGainNow", label: "Steer Gain" },
+  { id: "udsClutchPWM", label: "Pump Duty", gens: UDS_GENS },
+  { id: "steeringAngle", label: "Steering", notGens: NO_STEER_GENS },
+  { id: "steeringGainNow", label: "Steer Gain", gens: STEER_SCALE_GENS },
 ];
+const dashTileForGen = (sig) =>
+  (!sig.gens || sig.gens.includes(_haldexGeneration)) && !(sig.notGens && sig.notGens.includes(_haldexGeneration));
 
 const DASH_DEFAULT_ON = [
   "udsClutchTemp",
@@ -2412,6 +2890,7 @@ const DASH_DEFAULT_ON = [
   "boost",
   "haldexEngagement",
   "rpm",
+  "haldexTempC",
 ];
 
 function loadDashSelection() {
@@ -2440,7 +2919,7 @@ function applyDashSelection(set) {
     const tile = document.querySelector(
       `.glance-card [data-signal="${sig.id}"]`,
     );
-    if (tile) tile.style.display = set.has(sig.id) ? "" : "none";
+    if (tile) tile.style.display = set.has(sig.id) && dashTileForGen(sig) ? "" : "none";
   });
 }
 
@@ -2448,7 +2927,7 @@ function buildDashCustomizer(set) {
   const host = document.getElementById("dashTileOptions");
   if (!host) return;
   host.innerHTML = "";
-  DASH_SIGNALS.forEach((sig) => {
+  DASH_SIGNALS.filter(dashTileForGen).forEach((sig) => {
     const label = document.createElement("label");
     label.className = "tile-opt";
     const cb = document.createElement("input");
@@ -2472,6 +2951,10 @@ function initDashTiles() {
   const set = loadDashSelection();
   applyDashSelection(set);
   buildDashCustomizer(set);
+  if (!initDashTiles._liveDone) {
+    initDashTiles._liveDone = true;
+    initLiveRefreshSelect();
+  }
 }
 
 // ---- Tune surface (pseudo-3D) ----------------------------------------------
@@ -2556,13 +3039,12 @@ function drawTuneChart() {
     return { x: x * persp, y: -up * persp, depth };
   };
 
-  // Fit the whole surface (plus its lock-0 floor corners) into the viewBox by
-  // measuring the projected bounding box, then scaling and centring to it.
+  // Fit the whole 0-100 % box (its 8 corners) into the viewBox by measuring the
+  // projected bounding box, then scaling and centring to it. Framing on the box,
+  // not the current heights, keeps the view still while a point is dragged.
+  const lv = lockHeight; // a PT cell sits on the floor (it asks for no number)
   const pts = [];
-  for (let r = 0; r < rows; r++) {
-    for (let c = 0; c < cols; c++) pts.push(world(c, r, currentLock[r][c]));
-  }
-  pts.push(world(0, 0, 0), world(cols - 1, 0, 0), world(0, rows - 1, 0), world(cols - 1, rows - 1, 0));
+  [0, 100].forEach((lock) => pts.push(world(0, 0, lock), world(cols - 1, 0, lock), world(0, rows - 1, lock), world(cols - 1, rows - 1, lock)));
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
   pts.forEach((p) => {
     if (p.x < minX) minX = p.x;
@@ -2590,10 +3072,10 @@ function drawTuneChart() {
   for (let r = 0; r < rows - 1; r++) {
     for (let c = 0; c < cols - 1; c++) {
       const depth =
-        (world(c, r, currentLock[r][c]).depth +
-          world(c + 1, r, currentLock[r][c + 1]).depth +
-          world(c, r + 1, currentLock[r + 1][c]).depth +
-          world(c + 1, r + 1, currentLock[r + 1][c + 1]).depth) / 4;
+        (world(c, r, lv(r, c)).depth +
+          world(c + 1, r, lv(r, c + 1)).depth +
+          world(c, r + 1, lv(r + 1, c)).depth +
+          world(c + 1, r + 1, lv(r + 1, c + 1)).depth) / 4;
       facets.push({ r, c, depth });
     }
   }
@@ -2602,12 +3084,14 @@ function drawTuneChart() {
     const corners = [[r, c], [r, c + 1], [r + 1, c + 1], [r + 1, c]];
     const poly = corners
       .map(([rr, cc]) => {
-        const p = tuneProject(cc, rr, currentLock[rr][cc]);
+        const p = tuneProject(cc, rr, lv(rr, cc));
         return `${p.x.toFixed(1)},${p.y.toFixed(1)}`;
       })
       .join(" ");
-    const avg = (currentLock[r][c] + currentLock[r][c + 1] + currentLock[r + 1][c] + currentLock[r + 1][c + 1]) / 4;
-    svg += `<polygon points="${poly}" fill="rgb(${heatRGB(avg / 100)})" fill-opacity="0.55" stroke="rgba(0,0,0,0.7)" stroke-width="0.5" stroke-linejoin="round"/>`;
+    const avg = (lv(r, c) + lv(r, c + 1) + lv(r + 1, c) + lv(r + 1, c + 1)) / 4;
+    const touchesPT = corners.some(([rr, cc]) => isPTCell(rr, cc));
+    const fill = touchesPT ? "70,76,84" : heatRGB(avg / 100); // greyed next to a PT point
+    svg += `<polygon points="${poly}" fill="rgb(${fill})" fill-opacity="0.55" stroke="rgba(0,0,0,0.7)" stroke-width="0.5" stroke-linejoin="round"/>`;
   });
 
   // Floor footprint: outline the full lock-0 square under the surface, then drop
@@ -2627,7 +3111,7 @@ function drawTuneChart() {
 
   const corners3d = [[0, 0], [cols - 1, 0], [0, rows - 1], [cols - 1, rows - 1]];
   corners3d.forEach(([c, r]) => {
-    const topP = tuneProject(c, r, currentLock[r][c]);
+    const topP = tuneProject(c, r, lv(r, c));
     const footP = tuneProject(c, r, 0);
     svg += `<line x1="${footP.x.toFixed(1)}" y1="${footP.y.toFixed(1)}" x2="${topP.x.toFixed(1)}" y2="${topP.y.toFixed(1)}" stroke="#6b7280" stroke-width="0.8" stroke-dasharray="2 2"/>`;
   });
@@ -2645,6 +3129,24 @@ function drawTuneChart() {
   svg += `<text x="${(speedEdge.pb.x + 3).toFixed(1)}" y="${(speedEdge.pb.y + 10).toFixed(1)}" text-anchor="start" font-size="7.5" fill="#6b7280">${speedHeader[cols - 1]}</text>`;
   svg += `<text x="${(throttleEdge.pa.x + 4).toFixed(1)}" y="${(throttleEdge.pa.y + 2).toFixed(1)}" text-anchor="start" font-size="7.5" fill="#6b7280">${throttleHeader[0]}</text>`;
 
+  // The grid points that can be held and dragged
+  tuneNodes = [];
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const p = tuneProject(c, r, lv(r, c));
+      tuneNodes.push({ r, c, x: p.x, y: p.y, depth: world(c, r, lv(r, c)).depth });
+      const active = tuneDragNode && tuneDragNode.r === r && tuneDragNode.c === c;
+      if (active) {
+        svg += `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="6" fill="#ef4444" stroke="#fff" stroke-width="1.5"/>`;
+        svg += `<text x="${p.x.toFixed(1)}" y="${(p.y - 10).toFixed(1)}" text-anchor="middle" font-size="10" font-weight="700" fill="#fff">${currentLock[r][c]}%</text>`;
+      } else if (isPTCell(r, c)) {
+        svg += `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="2.6" fill="rgb(70,76,84)" stroke="#9ca3af" stroke-width="0.6"/>`;
+      } else {
+        svg += `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="2.2" fill="#fff" fill-opacity="0.35"/>`;
+      }
+    }
+  }
+
   // Live operating point: a dashed stem from the floor up to a dot riding the
   // surface. Both are positioned by updateChartMarker.
   svg += `<line id="chartMarkerStem" stroke="#fff" stroke-width="1" stroke-dasharray="2 2" visibility="hidden"/>`;
@@ -2653,7 +3155,7 @@ function drawTuneChart() {
   svg += `<g id="selDots"></g>`;
   svg += `</svg>`;
 
-  host.innerHTML = svg;
+  chartLayer(host).innerHTML = svg; // keeps the drag overlay (attachCurveDrag)
 
   if (legend) {
     legend.innerHTML =
@@ -2691,7 +3193,7 @@ function updateChartMarker() {
     x: lerp(lerp(q00.x, q10.x, tc), lerp(q01.x, q11.x, tc), tr),
     y: lerp(lerp(q00.y, q10.y, tc), lerp(q01.y, q11.y, tc), tr),
   });
-  const corner = (cc, rr) => tuneProject(cc, rr, currentLock[rr][cc]);
+  const corner = (cc, rr) => tuneProject(cc, rr, lockHeight(rr, cc));
   const top = blend(corner(c0, r0), corner(c1, r0), corner(c0, r1), corner(c1, r1));
   // Blend the projected floor corners the same way, so the stem foot rides the
   // drawn floor grid lines instead of the perspective-curved path a fractional
@@ -2710,6 +3212,804 @@ function updateChartMarker() {
     stem.setAttribute("visibility", "visible");
   }
 }
+
+// ---- Expert PT cells, chart dragging, unsaved changes, Restore -------------
+const CHART_HOLD_MS = 450; // hold a chart point this long before it can be dragged
+
+function isPTCell(r, c) {
+  return !!(currentPT[r] && currentPT[r][c]);
+}
+// Height a cell is drawn at: a PT cell asks for no number, so it sits on the floor.
+function lockHeight(r, c) {
+  return isPTCell(r, c) ? 0 : currentLock[r][c];
+}
+
+// A lock cell: its number and colour, or (PT) a dark shade of that colour with
+// "PT" and the kept number faded underneath.
+function paintLockCell(cell, throttle, speed) {
+  const value = currentLock[throttle][speed];
+  updateCellColor(cell, value);
+  const pt = isPTCell(throttle, speed);
+  cell.classList.toggle("pt", pt);
+  if (pt) cell.innerHTML = `<span class="pt-label">PT</span><span class="pt-kept">${value}</span>`;
+  else cell.textContent = String(value);
+}
+
+// PT on / off for the selected cells: all PT already = clear them, else make them all PT.
+function toggleSelectionPT() {
+  if (selectedCells.size === 0) return;
+  const keys = [...selectedCells].map((k) => k.split(",").map(Number));
+  const allPT = keys.every(([r, c]) => isPTCell(r, c));
+  keys.forEach(([r, c]) => {
+    if (!currentPT[r]) return;
+    currentPT[r][c] = allPT ? 0 : 1;
+    const cell = cellForRC(r, c);
+    if (cell) paintLockCell(cell, r, c);
+  });
+  haptic(30);
+  drawTuneChart();
+  updateUnsaved();
+  showNotification(allPT ? "PT cleared - the kept numbers are back" : "Cells set to PT - Apply to send");
+}
+
+// Tune / steering curve from /api/settings (page load and the Restore buttons).
+function applyTuneFromSettings(data) {
+  if (Array.isArray(data.speedArray)) speedHeader = data.speedArray.slice();
+  if (Array.isArray(data.throttleArray)) throttleHeader = data.throttleArray.slice();
+  if (Array.isArray(data.lockArray)) currentLock = data.lockArray.map((row) => row.slice());
+  currentPT = normalisePT(data.lockPT);
+  rememberSavedTune();
+}
+
+function applySteeringFromSettings(data) {
+  if (Array.isArray(data.steeringArray)) steeringHeader = data.steeringArray.slice();
+  if (Array.isArray(data.steeringLockScaleArray)) steeringScale = data.steeringLockScaleArray.slice();
+  // the throttle override (older firmware does not send it: keep the defaults)
+  if (typeof data.steeringThrottleOverrideEnabled === "boolean") steeringThrottleOverrideEnabled = data.steeringThrottleOverrideEnabled;
+  if (typeof data.steeringThrottleOverrideStart === "number") steeringThrottleOverrideStart = data.steeringThrottleOverrideStart;
+  if (typeof data.steeringThrottleOverrideFull === "number") steeringThrottleOverrideFull = data.steeringThrottleOverrideFull;
+  showSteeringOverride();
+  rememberSavedSteering();
+}
+
+// What the controller has saved, to tell when the page differs from it.
+let savedTuneJson = null;
+let savedSteeringJson = null;
+const tuneJson = () => JSON.stringify([speedHeader, throttleHeader, currentLock, currentPT]);
+function steeringJson(fromInputs) {
+  const box = (id, fallback) => {
+    const el = document.getElementById(id);
+    return fromInputs && el ? Number(el.value) : fallback;
+  };
+  return JSON.stringify([steeringHeader, steeringScale,
+    box("steeringThrottleOverrideStart", steeringThrottleOverrideStart),
+    box("steeringThrottleOverrideFull", steeringThrottleOverrideFull)]);
+}
+function rememberSavedTune() { savedTuneJson = tuneJson(); updateUnsaved(); }
+function rememberSavedSteering() { savedSteeringJson = steeringJson(false); updateUnsaved(); }
+
+// Save buttons stand out and Restore is usable only while something is not saved.
+function updateUnsaved() {
+  const mark = (saveId, restoreId, noteId, dirty) => {
+    const save = document.getElementById(saveId);
+    const restore = document.getElementById(restoreId);
+    const note = document.getElementById(noteId);
+    if (save) save.classList.toggle("btn-unsaved", dirty);
+    if (restore) restore.disabled = !dirty;
+    if (note) note.hidden = !dirty;
+  };
+  mark("saveMap", "restoreSavedMap", "mapUnsaved", savedTuneJson !== null && tuneJson() !== savedTuneJson);
+  mark("saveSteeringScale", "restoreSavedSteering", "steeringUnsaved",
+    savedSteeringJson !== null && steeringJson(true) !== savedSteeringJson);
+}
+
+// Restore = back to what is saved on the controller (not the defaults).
+async function restoreSavedTune() {
+  const data = await fetchJson("/api/settings");
+  if (!data || !Array.isArray(data.lockArray)) {
+    showNotification("Could not reach the controller", "error");
+    return;
+  }
+  applyTuneFromSettings(data);
+  buildMapGrid();
+  clearSelection();
+  drawTuneChart();
+  updateUnsaved();
+  showNotification("Tune restored from the controller");
+}
+
+async function restoreSavedSteering() {
+  const data = await fetchJson("/api/settings");
+  if (!data || !Array.isArray(data.steeringLockScaleArray)) {
+    showNotification("Could not reach the controller", "error");
+    return;
+  }
+  applySteeringFromSettings(data);
+  drawSteerChart();
+  showNotification("Steering curve restored from the controller");
+}
+
+// The draw functions write their SVG into this child, so the touch overlay that
+// attachCurveDrag puts over the chart survives every redraw.
+function chartLayer(host) {
+  let layer = host.querySelector(":scope > .chart-svg");
+  if (!layer) {
+    layer = document.createElement("div");
+    layer.className = "chart-svg";
+    host.prepend(layer);
+  }
+  return layer;
+}
+
+let dragBubble = null;
+function showDragBubble(x, y, text) {
+  if (!dragBubble) {
+    dragBubble = document.createElement("div");
+    dragBubble.className = "drag-bubble";
+    document.body.appendChild(dragBubble);
+  }
+  dragBubble.textContent = text;
+  dragBubble.style.left = x + "px";
+  dragBubble.style.top = y + "px";
+  dragBubble.hidden = false;
+}
+function hideDragBubble() { if (dragBubble) dragBubble.hidden = true; }
+
+// Same outline icons as the header full-screen button
+const CHART_ICON_OPEN = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></svg>';
+const CHART_ICON_CLOSE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>';
+
+// Hold a point on a chart, slide up / down to change it, release to set it.
+// Sliding off the chart cancels (the point snaps back). Until the hold completes
+// a touch is left alone, so a swipe over the chart scrolls the page; once it
+// has, touchmove is cancelled so the page stays put during the drag.
+// opts:
+//   pick(x, y, radius) -> node {value, locked} or null  (SVG units)
+//   unitsPerPct(node)  -> SVG units the finger moves for 1 %
+//   show(node, value, active) -> put value in the model and redraw
+//   done(node)         -> after a release that set a value
+//   label(node, from, to) -> bubble text
+//   lockedText(node)   -> message for a point that cannot be dragged
+function attachCurveDrag(host, opts) {
+  host.classList.add("chart-drag");
+  const overlay = document.createElement("div");
+  overlay.className = "chart-touch";
+  overlay.addEventListener("contextmenu", (event) => event.preventDefault()); // a long hold is ours, not the browser's
+  host.appendChild(overlay);
+
+  let grab = null;
+  let frame = 0;
+  let lastTouchMs = 0;
+
+  // Full screen on a phone held upright: the chart is turned 90 degrees by CSS
+  // (chart-rotated) so it gets the long side of the screen. Touches arrive in
+  // screen coordinates, so the maths below works in the chart's own frame.
+  const rotated = () => host.classList.contains("chart-rotated");
+  const toLocal = (x, y) => (rotated() ? { x: y, y: window.innerWidth - x } : { x, y });
+  const rectToLocal = (r) => (rotated()
+    ? { left: r.top, top: window.innerWidth - r.right, width: r.height, height: r.width }
+    : { left: r.left, top: r.top, width: r.width, height: r.height });
+
+  // Where the drawing really is on screen: full screen letterboxes it, so work
+  // from the viewBox, not the element box. A pinch zoom is in the rect already.
+  const svgBox = () => {
+    const svg = host.querySelector("svg");
+    if (!svg) return null;
+    const rect = rectToLocal(svg.getBoundingClientRect());
+    const vb = svg.viewBox && svg.viewBox.baseVal;
+    const vbW = vb && vb.width ? vb.width : rect.width;
+    const vbH = vb && vb.height ? vb.height : rect.height;
+    const scale = Math.min(rect.width / vbW, rect.height / vbH) || 1; // screen px per SVG unit
+    const left = rect.left + (rect.width - vbW * scale) / 2;
+    const top = rect.top + (rect.height - vbH * scale) / 2;
+    return { left, top, right: left + vbW * scale, bottom: top + vbH * scale, k: 1 / scale };
+  };
+  const offChart = (x, y) => {
+    const box = svgBox();
+    if (!box) return true;
+    const margin = 10;
+    const vis = rectToLocal(host.getBoundingClientRect()); // zoomed in, the screen edge is the limit
+    const left = Math.max(box.left, vis.left), right = Math.min(box.right, vis.left + vis.width);
+    const top = Math.max(box.top, vis.top), bottom = Math.min(box.bottom, vis.top + vis.height);
+    return x < left - margin || x > right + margin || y < top - margin || y > bottom + margin;
+  };
+
+  // Full screen: a bigger chart = finer steps and easier picking. On a phone it
+  // asks for real full screen locked sideways (Android); where that is not
+  // possible and the screen is upright, the chart is drawn turned 90 degrees.
+  // Two fingers pinch / pan; one finger on empty space pans once zoomed.
+  const isPhone = () => window.matchMedia && window.matchMedia("(pointer: coarse)").matches;
+  const expanded = () => host.classList.contains("chart-expanded");
+  const expandBtn = document.createElement("button");
+  expandBtn.type = "button";
+  expandBtn.className = "chart-expand";
+  host.appendChild(expandBtn);
+
+  let view = { z: 1, tx: 0, ty: 0 };
+  let gesture = null;
+  const ZOOM_MAX = 4;
+  const applyView = () => {
+    const layer = host.querySelector(":scope > .chart-svg");
+    if (!layer) return;
+    layer.style.transform = view.z === 1 ? "" : `translate(${view.tx}px, ${view.ty}px) scale(${view.z})`;
+  };
+  const resetView = () => { view = { z: 1, tx: 0, ty: 0 }; gesture = null; applyView(); };
+
+  const layout = () => {
+    const rot = expanded() && isPhone() && window.innerHeight > window.innerWidth;
+    host.classList.toggle("chart-rotated", rot);
+    document.body.classList.toggle("chart-rotated", rot);
+    host.style.width = rot ? window.innerHeight + "px" : "";
+    host.style.height = rot ? window.innerWidth + "px" : "";
+    host.style.left = rot ? window.innerWidth + "px" : "";
+    resetView();
+  };
+
+  let openedFs = false;
+  const enterFullscreen = async () => {
+    const el = document.documentElement;
+    const req = el.requestFullscreen || el.webkitRequestFullscreen;
+    if (!isPhone() || !req || document.fullscreenElement || document.webkitFullscreenElement) return;
+    try {
+      await req.call(el, { navigationUI: "hide" }); // must start inside the tap
+      openedFs = true;
+    } catch (e) { return; } // not allowed: the CSS rotation still applies
+    try {
+      if (screen.orientation && screen.orientation.lock) await screen.orientation.lock("landscape");
+    } catch (e) { /* no lock here: rotated by CSS while upright */ }
+    layout();
+  };
+  const leaveFullscreen = () => {
+    try { if (screen.orientation && screen.orientation.unlock) screen.orientation.unlock(); } catch (e) { /* none */ }
+    if (!openedFs) return;
+    openedFs = false;
+    const exit = document.exitFullscreen || document.webkitExitFullscreen;
+    if (exit && (document.fullscreenElement || document.webkitFullscreenElement)) {
+      try { const p = exit.call(document); if (p && p.catch) p.catch(() => {}); } catch (e) { /* already out */ }
+    }
+  };
+
+  const setExpanded = (on) => {
+    host.classList.toggle("chart-expanded", on);
+    document.body.classList.toggle("chart-open", on);
+    expandBtn.innerHTML = on ? CHART_ICON_CLOSE : CHART_ICON_OPEN;
+    expandBtn.setAttribute("aria-label", on ? "Close full screen" : "Full screen");
+    expandBtn.title = on ? "Close full screen" : "Full screen";
+    if (!on) leaveFullscreen();
+    layout();
+  };
+  setExpanded(false);
+  expandBtn.addEventListener("click", () => {
+    const on = !expanded();
+    setExpanded(on);
+    if (on) enterFullscreen();
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && expanded()) setExpanded(false);
+  });
+  // Android back / swipe out of browser full screen: close the chart too
+  ["fullscreenchange", "webkitfullscreenchange"].forEach((name) => document.addEventListener(name, () => {
+    if (!document.fullscreenElement && !document.webkitFullscreenElement && openedFs) {
+      openedFs = false;
+      if (expanded()) setExpanded(false);
+    } else if (expanded()) layout();
+  }));
+  window.addEventListener("resize", () => { if (expanded()) layout(); });
+  window.addEventListener("orientationchange", () => { if (expanded()) setTimeout(layout, 250); });
+
+  // Pinch / pan: keep the drawing point that was under the fingers under them.
+  const layerOrigin = () => {
+    const layer = host.querySelector(":scope > .chart-svg");
+    return layer ? { x: layer.offsetLeft, y: layer.offsetTop, w: layer.offsetWidth, h: layer.offsetHeight } : null;
+  };
+  const touchesLocal = (touches) => Array.from(touches).slice(0, 2).map((t) => toLocal(t.clientX, t.clientY));
+  const gestureStart = (pts) => {
+    const o = layerOrigin();
+    if (!o) return;
+    const m = pts.length > 1 ? { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 } : pts[0];
+    const d0 = pts.length > 1 ? Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y) : 0;
+    gesture = { d0, z0: view.z, cx: (m.x - o.x - view.tx) / view.z, cy: (m.y - o.y - view.ty) / view.z };
+  };
+  const gestureMove = (pts) => {
+    const o = layerOrigin();
+    if (!gesture || !o) return;
+    const m = pts.length > 1 ? { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 } : pts[0];
+    let z = gesture.z0;
+    if (gesture.d0 > 20 && pts.length > 1) z = gesture.z0 * Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y) / gesture.d0;
+    z = Math.max(1, Math.min(ZOOM_MAX, z));
+    // never pull the drawing's edge inside the screen
+    const tx = Math.min(0, Math.max(o.w * (1 - z), m.x - o.x - z * gesture.cx));
+    const ty = Math.min(0, Math.max(o.h * (1 - z), m.y - o.y - z * gesture.cy));
+    view = { z, tx: z === 1 ? 0 : tx, ty: z === 1 ? 0 : ty };
+    applyView();
+  };
+  const redraw = () => {
+    if (frame) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      if (grab && grab.armed && !grab.cancelled) opts.show(grab.node, grab.value, true);
+    });
+  };
+
+  const arm = () => {
+    if (!grab) return;
+    grab.timer = null;
+    if (grab.node.locked) {
+      showNotification(opts.lockedText(grab.node));
+      grab = null;
+      return;
+    }
+    grab.armed = true;
+    haptic(30);
+    opts.show(grab.node, grab.value, true);
+    showDragBubble(grab.x, grab.y, opts.label(grab.node, grab.from, grab.value));
+  };
+  const start = (x, y) => {
+    const box = svgBox();
+    if (!box) return false;
+    const p = toLocal(x, y);
+    const node = opts.pick((p.x - box.left) * box.k, (p.y - box.top) * box.k, 22 * box.k);
+    if (!node) return false; // not on a point: an ordinary touch
+    grab = { node, x, y, lx: p.x, ly: p.y, k: box.k, armed: false, cancelled: false, from: node.value, value: node.value };
+    grab.timer = setTimeout(arm, CHART_HOLD_MS);
+    return true;
+  };
+  // true = this move belongs to a drag (the page must not scroll)
+  const move = (x, y) => {
+    if (!grab) return false;
+    if (!grab.armed) {
+      if (Math.hypot(x - grab.x, y - grab.y) > 10) { // moved before the hold: a scroll
+        clearTimeout(grab.timer);
+        grab = null;
+      }
+      return false;
+    }
+    if (grab.cancelled) return true;
+    const p = toLocal(x, y);
+    if (offChart(p.x, p.y)) {
+      grab.cancelled = true;
+      opts.show(grab.node, grab.from, false); // snap back
+      showDragBubble(x, y, "Cancelled");
+      haptic(30);
+      return true;
+    }
+    const value = Math.max(0, Math.min(100, Math.round(grab.from + ((grab.ly - p.y) * grab.k) / opts.unitsPerPct(grab.node))));
+    if (value !== grab.value) {
+      grab.value = value;
+      redraw();
+    }
+    showDragBubble(x, y, opts.label(grab.node, grab.from, grab.value));
+    return true;
+  };
+  const end = (keep) => {
+    if (!grab) return;
+    if (grab.timer) clearTimeout(grab.timer);
+    const ended = grab;
+    grab = null;
+    if (frame) { cancelAnimationFrame(frame); frame = 0; }
+    if (!ended.armed) return;
+    if (ended.cancelled || !keep) {
+      opts.show(ended.node, ended.from, false);
+      setTimeout(hideDragBubble, ended.cancelled ? 600 : 0);
+      return;
+    }
+    hideDragBubble();
+    opts.show(ended.node, ended.value, false);
+    opts.done(ended.node);
+  };
+
+  overlay.addEventListener("touchstart", (event) => {
+    lastTouchMs = Date.now();
+    if (event.touches.length !== 1) { // a second finger: pinch / scroll, not a drag
+      end(false);
+      if (expanded()) gestureStart(touchesLocal(event.touches));
+      return;
+    }
+    gesture = null;
+    const t = event.touches[0];
+    if (!start(t.clientX, t.clientY) && expanded() && view.z > 1) gestureStart(touchesLocal(event.touches)); // pan
+  }, { passive: true });
+  overlay.addEventListener("touchmove", (event) => {
+    if (gesture) {
+      gestureMove(touchesLocal(event.touches));
+      if (event.cancelable) event.preventDefault();
+      return;
+    }
+    const touch = event.touches[0];
+    const hadGrab = !!grab;
+    if (move(touch.clientX, touch.clientY) && event.cancelable) event.preventDefault();
+    // zoomed in: a swipe that began on a point (before the hold) pans instead
+    if (hadGrab && !grab && expanded() && view.z > 1) gestureStart(touchesLocal(event.touches));
+  }, { passive: false });
+  overlay.addEventListener("touchend", (event) => {
+    lastTouchMs = Date.now();
+    if (gesture) { // one of two fingers lifted: carry on panning with the other
+      gesture = null;
+      if (event.touches.length === 1 && view.z > 1) gestureStart(touchesLocal(event.touches));
+      return;
+    }
+    end(true);
+  });
+  overlay.addEventListener("touchcancel", () => { lastTouchMs = Date.now(); gesture = null; end(false); });
+
+  // Mouse (desktop): same hold, then drag. Phones also send mouse events after
+  // a touch - ignore those.
+  overlay.addEventListener("mousedown", (event) => {
+    if (event.button !== 0 || grab || Date.now() - lastTouchMs < 800) return;
+    if (start(event.clientX, event.clientY)) event.preventDefault();
+  });
+  window.addEventListener("mousemove", (event) => { if (grab && Date.now() - lastTouchMs >= 800) move(event.clientX, event.clientY); });
+  window.addEventListener("mouseup", () => { if (Date.now() - lastTouchMs >= 800) end(true); });
+}
+
+// Lock Map Surface: hold a grid point, slide up / down.
+let tuneNodes = [];      // screen positions from the last drawTuneChart()
+let tuneDragNode = null; // { r, c } while dragging - drawn bigger
+
+function initTuneChartDrag() {
+  const host = document.getElementById("tuneChart");
+  if (!host) return;
+  attachCurveDrag(host, {
+    pick: (x, y, radius) => {
+      let best = null;
+      tuneNodes.forEach((n) => {
+        const d = Math.hypot(n.x - x, n.y - y);
+        if (d > radius) return;
+        // closest wins; where two overlap (within 3 units) the one nearer the viewer wins
+        if (!best || d < best.d - 3 || (Math.abs(d - best.d) <= 3 && n.depth < best.n.depth)) best = { n, d };
+      });
+      if (!best) return null;
+      const { r, c } = best.n;
+      return { r, c, value: currentLock[r][c], locked: isPTCell(r, c) };
+    },
+    unitsPerPct: (node) => {
+      const units = (tuneProject(node.c, node.r, 0).y - tuneProject(node.c, node.r, 100).y) / 100;
+      return units > 0.05 ? units : 0.05;
+    },
+    show: (node, value, active) => {
+      currentLock[node.r][node.c] = value;
+      tuneDragNode = active ? node : null;
+      drawTuneChart();
+    },
+    done: (node) => {
+      const cell = cellForRC(node.r, node.c);
+      if (cell) paintLockCell(cell, node.r, node.c);
+      updateUnsaved();
+    },
+    label: (node, from, to) => `${throttleHeader[node.r]}% / ${speedHeader[node.c]} km/h: ${from} to ${to}%`,
+    lockedText: () => "PT cell - select it in the table and press PT to bring its number back",
+  });
+}
+
+// Steering-angle lock scale curve: the five points evenly spaced across (each
+// labelled with its angle), lock % up. The firmware blends in a straight line
+// between neighbouring points, so straight lines here are exact.
+let steerNodes = [];
+let steerDragIdx = -1;
+let steerPlotH = 128;
+
+function drawSteerChart() {
+  const host = document.getElementById("steerChart");
+  if (!host) return;
+  // Literal colours, as the other Edge charts (string-built SVG)
+  const GRID = "#404040", LABEL = "#9ca3af", CURVE = "#ef4444", PANEL = "#2a2a2a", TEXT = "#ffffff";
+  const W = 340, H = 170, mL = 34, mR = 14, mT = 14, mB = 28;
+  const plotW = W - mL - mR, plotH = H - mT - mB;
+  steerPlotH = plotH;
+  const lastIdx = Math.max(1, steeringHeader.length - 1);
+  const xOf = (i) => mL + (i / lastIdx) * plotW;
+  const yOf = (pct) => mT + (1 - Math.max(0, Math.min(100, pct)) / 100) * plotH;
+
+  let svg = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Steering-angle lock scale curve">`;
+  [0, 50, 100].forEach((pct) => {
+    const y = yOf(pct).toFixed(1);
+    svg += `<line x1="${mL}" y1="${y}" x2="${W - mR}" y2="${y}" stroke="${GRID}" stroke-width="1"/>`;
+    svg += `<text x="${mL - 6}" y="${(yOf(pct) + 3).toFixed(1)}" text-anchor="end" font-size="9" fill="${LABEL}">${pct}%</text>`;
+  });
+  const pts = steeringScale.map((pct, i) => `${xOf(i).toFixed(1)},${yOf(pct).toFixed(1)}`);
+  if (pts.length) {
+    const floorY = yOf(0).toFixed(1);
+    svg += `<polygon points="${xOf(0).toFixed(1)},${floorY} ${pts.join(" ")} ${xOf(pts.length - 1).toFixed(1)},${floorY}" fill="${CURVE}" fill-opacity="0.10"/>`;
+    svg += `<polyline points="${pts.join(" ")}" fill="none" stroke="${CURVE}" stroke-width="2" stroke-linejoin="round"/>`;
+  }
+  steerNodes = [];
+  steeringHeader.forEach((angle, i) => {
+    const x = xOf(i);
+    const y = yOf(steeringScale[i]);
+    steerNodes.push({ i, x, y });
+    const active = i === steerDragIdx;
+    svg += `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${active ? 7 : 4.5}" fill="${active ? CURVE : PANEL}" stroke="${CURVE}" stroke-width="2"/>`;
+    svg += `<text x="${x.toFixed(1)}" y="${H - 10}" text-anchor="middle" font-size="9" fill="${LABEL}">${angle} deg</text>`;
+    svg += `<text x="${x.toFixed(1)}" y="${(y - (active ? 12 : 9)).toFixed(1)}" text-anchor="middle" font-size="${active ? 11 : 8}" font-weight="700" fill="${active ? TEXT : LABEL}">${steeringScale[i]}%</text>`;
+  });
+  svg += `</svg>`;
+  chartLayer(host).innerHTML = svg;
+}
+
+function initSteerChartDrag() {
+  const host = document.getElementById("steerChart");
+  if (!host) return;
+  drawSteerChart();
+  attachCurveDrag(host, {
+    pick: (x, y, radius) => {
+      let best = null;
+      steerNodes.forEach((n) => {
+        const d = Math.hypot(n.x - x, n.y - y);
+        if (d <= radius && (!best || d < best.d)) best = { n, d };
+      });
+      return best ? { i: best.n.i, value: steeringScale[best.n.i], locked: false } : null;
+    },
+    unitsPerPct: () => steerPlotH / 100,
+    show: (node, value, active) => {
+      steeringScale[node.i] = value;
+      steerDragIdx = active ? node.i : -1;
+      drawSteerChart();
+    },
+    done: () => updateUnsaved(),
+    label: (node, from, to) => `${steeringHeader[node.i]} deg: ${from} to ${to}%`,
+    lockedText: () => "",
+  });
+}
+
+// Throttle override switch and boxes from the variables; boxes greyed while off.
+function showSteeringOverride() {
+  const en = document.getElementById("steeringThrottleOverrideEnabled");
+  const st = document.getElementById("steeringThrottleOverrideStart");
+  const fu = document.getElementById("steeringThrottleOverrideFull");
+  const table = document.getElementById("steeringThrottleOverrideTable");
+  if (en) en.checked = steeringThrottleOverrideEnabled;
+  if (st) st.value = steeringThrottleOverrideStart;
+  if (fu) fu.value = steeringThrottleOverrideFull;
+  if (table) table.style.opacity = steeringThrottleOverrideEnabled ? "" : "0.4";
+}
+
+// Read the override boxes. Returns null (and warns) when Full % is not above Start %.
+function readSteeringOverrideBoxes() {
+  const st = document.getElementById("steeringThrottleOverrideStart");
+  const fu = document.getElementById("steeringThrottleOverrideFull");
+  if (!st || !fu) return { start: steeringThrottleOverrideStart, full: steeringThrottleOverrideFull };
+  const start = Math.max(0, Math.min(100, Math.round(Number(st.value) || 0)));
+  const full = Math.max(0, Math.min(100, Math.round(Number(fu.value) || 0)));
+  if (full <= start) {
+    showNotification("Throttle override: Full % must be above Start %", "error");
+    return null;
+  }
+  return { start, full };
+}
+
+async function postTune(body) {
+  const resp = await fetchJson("/api/tune", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return !!(resp && resp.ok !== false);
+}
+
+// The override switch saves straight away, like the other switches.
+async function saveSteeringThrottleOverride() {
+  const en = document.getElementById("steeringThrottleOverrideEnabled");
+  const boxes = readSteeringOverrideBoxes();
+  if (!en || !boxes) {
+    if (en) en.checked = steeringThrottleOverrideEnabled; // nothing saved: put the switch back
+    return;
+  }
+  const ok = await postTune({
+    steeringThrottleOverrideEnabled: en.checked,
+    steeringThrottleOverrideStart: boxes.start,
+    steeringThrottleOverrideFull: boxes.full,
+  });
+  if (!ok) {
+    en.checked = steeringThrottleOverrideEnabled;
+    showNotification("Failed to save the throttle override", "error");
+    return;
+  }
+  steeringThrottleOverrideEnabled = en.checked;
+  steeringThrottleOverrideStart = boxes.start;
+  steeringThrottleOverrideFull = boxes.full;
+  showSteeringOverride();
+  rememberSavedSteering();
+  showNotification("Throttle override saved");
+}
+
+// Save Curve: the five points and the override numbers.
+async function saveSteeringCurve() {
+  const boxes = readSteeringOverrideBoxes();
+  if (!boxes) return;
+  const ok = await postTune({
+    steeringArray: steeringHeader,
+    steeringLockScaleArray: steeringScale,
+    steeringThrottleOverrideEnabled: steeringThrottleOverrideEnabled,
+    steeringThrottleOverrideStart: boxes.start,
+    steeringThrottleOverrideFull: boxes.full,
+  });
+  if (!ok) {
+    showNotification("Failed to save the steering curve", "error");
+    return;
+  }
+  steeringThrottleOverrideStart = boxes.start;
+  steeringThrottleOverrideFull = boxes.full;
+  rememberSavedSteering();
+  showNotification("Steering curve saved");
+  // the sliders are worked out from the curve on the controller: show them
+  const data = await fetchJson("/api/settings");
+  if (data) applySteerGainSliders(data);
+}
+
+// A taper slider changed: the controller rebuilt the curve, so fetch and redraw
+// it once the slider has settled.
+let steerReloadTimer = null;
+function reloadSteeringCurveSoon() {
+  clearTimeout(steerReloadTimer);
+  steerReloadTimer = setTimeout(async () => {
+    const data = await fetchJson("/api/settings");
+    if (!data) return;
+    applySteeringFromSettings(data);
+    drawSteerChart();
+  }, 500);
+}
+
+function initSteeringCurve() {
+  initSteerChartDrag();
+  showSteeringOverride();
+  const save = document.getElementById("saveSteeringScale");
+  if (save) save.addEventListener("click", saveSteeringCurve);
+  const restore = document.getElementById("restoreSavedSteering");
+  if (restore) restore.addEventListener("click", restoreSavedSteering);
+  const toggle = document.getElementById("steeringThrottleOverrideEnabled");
+  if (toggle) toggle.addEventListener("change", saveSteeringThrottleOverride);
+  ["steeringThrottleOverrideStart", "steeringThrottleOverrideFull"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener("input", updateUnsaved);
+  });
+  updateUnsaved();
+}
+
+// ---- CAN Test (Diag > CAN Status) ---------------------------------------
+// Which IDs each bus is receiving (so a tick can always be traced to its frames),
+// and a loop test for a unit with CHS wired to HDX: each bus sends one frame and
+// the other must hear it. Refreshed once a second while Diag is open.
+function initCanTest() {
+  const chs = document.getElementById("canIdsChassis");
+  const hdx = document.getElementById("canIdsHaldex");
+  const loopBtn = document.getElementById("canLoopTestBtn");
+  const clearBtn = document.getElementById("canIdsClearBtn");
+  const result = document.getElementById("canLoopResult");
+  if (!chs || !hdx) return;
+
+  const showIds = (el, bus) => {
+    if (!bus || !Array.isArray(bus.ids) || bus.ids.length === 0) {
+      el.textContent = "none";
+      return;
+    }
+    const ids = bus.ids.slice().sort((x, y) => x.ageMs - y.ageMs); // most recent first
+    el.innerHTML = ids.map((e) => `<span class="${e.ageMs > 3000 ? "old" : ""}">${e.id} x${e.count}</span>`).join(", ") +
+      (bus.moreIds ? ` <span class="old">+more</span>` : "");
+  };
+  const refresh = async () => {
+    const d = await fetchJson("/api/cantest");
+    if (!d || !Array.isArray(d.buses)) return null;
+    showIds(chs, d.buses[0]);
+    showIds(hdx, d.buses[1]);
+    return d;
+  };
+
+  setInterval(() => {
+    const page = document.getElementById("diagnostics-page");
+    if (page && page.classList.contains("active") && !document.hidden) refresh();
+  }, 1000);
+
+  if (clearBtn) clearBtn.addEventListener("click", async () => {
+    await fetchJson("/api/cantest/clear", { method: "POST" });
+    refresh();
+  });
+
+  if (loopBtn) loopBtn.addEventListener("click", async () => {
+    loopBtn.disabled = true;
+    result.hidden = false;
+    result.textContent = "Testing...";
+    const start = await fetchJson("/api/cantest/loop", { method: "POST" });
+    if (!start || !start.ok) {
+      result.textContent = (start && start.error) || "Couldn't start the test";
+      loopBtn.disabled = false;
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 400));
+    const d = await refresh();
+    loopBtn.disabled = false;
+    if (!d || !d.loop) { result.textContent = "No answer from the controller"; return; }
+    const seen = d.loop.seen, sent = d.loop.sent;
+    const mark = (ok) => (ok ? "OK" : "FAIL");
+    let text = `CHS to HDX ${mark(seen & 1)}, HDX to CHS ${mark(seen & 2)}`;
+    if (!(sent & 1) || !(sent & 2)) text += ` (couldn't send on ${!(sent & 1) ? "CHS" : "HDX"})`;
+    if (seen & 12) text += " - a bus heard its own frame: fault";
+    result.textContent = text;
+  });
+}
+
+// ---- Phone touch guards --------------------------------------------------
+// No long-press copy / context menu: the page uses long presses for real
+// actions (Expert PT cells, chart points). Text boxes, select, pre, code and
+// .allow-select keep it. Sliders are covered by Edge's guardTrackTaps (thumb
+// grab only) and the touch-action: pan-y rule in style.css, so upstream's
+// second slider guard is not ported.
+function initTouchGuards() {
+  document.addEventListener("contextmenu", (event) => {
+    const t = event.target;
+    if (t && t.closest && t.closest("input, textarea, select, pre, code, [contenteditable], .allow-select")) return;
+    event.preventDefault();
+  });
+}
+
+// ---- Fault codes (Diag > Fault Codes): read / clear the Haldex module's own codes ----
+let _dtcPollTimer = null;
+
+function dtcEscape(text) {
+  return String(text || "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+}
+
+function dtcRender(data) {
+  if (!data) return;
+  const proto = document.getElementById("dtcProtocol");
+  const status = document.getElementById("dtcStatus");
+  const list = document.getElementById("dtcList");
+  const readBtn = document.getElementById("dtcReadBtn");
+  const clearBtn = document.getElementById("dtcClearBtn");
+  if (proto) proto.textContent = data.supported ? data.protocol : "not available for this generation";
+  const busy = data.state === "busy";
+  if (readBtn) readBtn.disabled = busy || !data.supported;
+  if (clearBtn) clearBtn.disabled = busy || !data.supported;
+  if (status) {
+    if (busy) status.textContent = data.action === "clear" ? "Clearing..." : "Reading...";
+    else if (data.state === "idle") status.textContent = data.supported ? "Not read yet." : "Not available for this generation yet.";
+    else if (data.state === "error") status.textContent = "Failed: " + (data.message || "no answer");
+    else if (data.codes && data.codes.length) status.textContent = data.codes.length + " fault code" + (data.codes.length > 1 ? "s" : "") + " stored:";
+    else status.textContent = data.message || "No fault codes stored";
+  }
+  if (list) {
+    if (data.state === "done" && data.codes && data.codes.length) {
+      list.innerHTML = data.codes.map((c) =>
+        '<div class="diag-item"><span class="diag-label">' + dtcEscape(c.code) + '</span><span class="diag-value">' + dtcEscape(c.detail || "") + "</span></div>").join("");
+    } else if (!busy) {
+      list.innerHTML = "";
+    }
+  }
+}
+
+async function dtcRefresh() {
+  const data = await fetchJson("/api/dtc");
+  dtcRender(data);
+  if (data && data.state === "busy") {
+    clearTimeout(_dtcPollTimer);
+    _dtcPollTimer = setTimeout(dtcRefresh, 400);
+  }
+  return data;
+}
+
+async function dtcStart(action) {
+  if (action === "clear" && !confirm("Clear the Haldex module's fault codes?")) return;
+  const r = await fetchJson("/api/dtc/" + action, { method: "POST" });
+  if (r && r.ok === false && r.error) showNotification(r.error, "error");
+  await dtcRefresh();
+  if (action === "clear") setTimeout(() => dtcStart("read"), 1500); // show what is left (some codes come straight back)
+}
+
+function initDtc() {
+  const readBtn = document.getElementById("dtcReadBtn");
+  const clearBtn = document.getElementById("dtcClearBtn");
+  if (readBtn) readBtn.addEventListener("click", () => dtcStart("read"));
+  if (clearBtn) clearBtn.addEventListener("click", () => dtcStart("clear"));
+  dtcRefresh();
+}
+
+// Gen2 KWP: a refused security login waits 15 min before it asks again. The
+// button on the login-fault box tries once more now.
+document.addEventListener("click", async (e) => {
+  if (!e.target || e.target.id !== "kwpLoginRetryBtn") return;
+  const response = await fetchJson("/api/kwp/gen2login/reset", { method: "POST" });
+  if (response && response.ok) showNotification("Gen2 login will be tried once more");
+  else showNotification("Could not reset the Gen2 login", "error");
+});
 
 // PAL-friendly explainers for the Calibrate tab. Keyed by the data-info value on
 // each .calib-info button; opened in the shared #calibInfoModal. Kept as plain
@@ -2731,8 +4031,17 @@ function geoFields() {
   };
 }
 
+// This generation's default car from the firmware ({car, wheelbaseMm, ...});
+// null on firmware that has no per-generation defaults.
+let vehicleDefaults = null;
+
 function populateGeometry(data) {
   const f = geoFields();
+  vehicleDefaults = data.vehicleDefaults && data.vehicleDefaults.car ? data.vehicleDefaults : null;
+  const car = document.getElementById("vehicleDefaultsCar");
+  if (car) car.textContent = vehicleDefaults ? vehicleDefaults.car : "Audi TT Mk3";
+  const reset = document.getElementById("geoReset");
+  if (reset) reset.textContent = vehicleDefaults ? "Use defaults for this generation" : "Reset to Audi TT Mk3";
   if (!f.wheelbase) return;
   if (data.slipWheelbaseMm !== undefined) f.wheelbase.value = data.slipWheelbaseMm;
   if (data.slipTrackFrontMm !== undefined) f.trackFront.value = data.slipTrackFrontMm;
@@ -2774,6 +4083,15 @@ function initGeometry() {
   });
 
   reset.addEventListener("click", async () => {
+    if (vehicleDefaults) {
+      // The firmware puts this generation's car in (and lets the figures follow
+      // the generation again until new ones are typed in).
+      const ok = await saveSetting("vehicleDefaults", true);
+      const data = ok ? await fetchJson("/api/settings") : null;
+      if (data) populateGeometry(data);
+      setStatus(ok ? "Set to the defaults for " + (vehicleDefaults ? vehicleDefaults.car : "this generation") : "Could not save - check the connection", ok);
+      return;
+    }
     const d = GEO_DEFAULTS;
     f.wheelbase.value = d.wheelbase;
     f.trackFront.value = d.trackFront;
@@ -2827,14 +4145,6 @@ const CALIB_INFO = {
       "It is NOT a power or strength dial, and it is NOT your engine's torque. There is one correct value: the one where commanded and delivered match 1:1.\n\n" +
       "How to set it: run a Learn, look at the chart, and adjust this until the Sent vs Returned line sits on the dashed 1:1 diagonal.\n\n" +
       "Higher is not better. Too high and the coupling grabs early and slams shut; too low and it under-delivers. Once set, it applies whenever you drive.",
-  },
-  floor: {
-    title: "Launch PWM floor (experimental)",
-    body:
-      "Optional, experimental. It holds a minimum clutch PWM (solenoid duty) while lock is commanded, so engagement builds faster off the line - closer to what Stock reaches under launch.\n\n" +
-      "0% = off (default, unchanged behaviour). Leave it there unless you specifically want a firmer launch.\n\n" +
-      "It only applies while lock is actually commanded - off-throttle, FWD, and coasting still open the clutch, so it does not force the car to be always-engaged.\n\n" +
-      "How to tune it: watch the Clutch PWM readout on the Dashboard and raise this until PWM climbs to where you want. If it grabs mid-corner, back it off. It is a floor only - the Haldex still modulates above it.",
   },
 };
 
@@ -3044,7 +4354,8 @@ function initLearn() {
       if (!data.active) {
         stopPolling();
         if (data.progress === 102) {
-          statusText.textContent = "No Haldex CAN data recorded - check connection";
+          // CAN was fine (the tick): the clutch just never engaged during the sweep
+          statusText.textContent = "Learn finished, but the Haldex never reported any engagement. Check it locks in 50:50 (no fault or limp, no missing frames), then run Learn again.";
           statusText.style.color = "var(--danger)";
         } else if (data.progress === 103) {
           statusText.textContent = "Learn aborted - vehicle started moving. Stop the car and retry.";
@@ -3465,7 +4776,8 @@ function updateV9Status(data, chassisOk, haldexOk) {
   const slip = Array.isArray(data.cornerSlip) ? data.cornerSlip : Array.isArray(data.slip) ? data.slip : null;
   const slipCard = document.getElementById("wheelSlipCard");
   if (slip && slip.some((v) => v !== null && v !== undefined)) updateV9Status._slipSeen = true;
-  if (slipCard) slipCard.style.display = updateV9Status._slipSeen ? "" : "none";
+  // only generations whose wheel speeds are decoded per corner
+  if (slipCard) slipCard.style.display = updateV9Status._slipSeen && SLIP_GENS.includes(_haldexGeneration) ? "" : "none";
   ["slipFL", "slipFR", "slipRL", "slipRR"].forEach((id, i) => {
     const v = slip ? slip[i] : null;
     text(id, v === null || v === undefined ? "--" : v);
@@ -3476,15 +4788,84 @@ function updateV9Status(data, chassisOk, haldexOk) {
   const kwpDetails = document.getElementById("kwpDetails");
   if (kwpDetails) kwpDetails.style.display = kwp ? "" : "none";
   if (kwp) {
-    text("kwpOilTemp", num(kwp.oilTemp, 1));
-    text("kwpPlateTemp", num(kwp.plateTemp, 1));
-    text("kwpSupplyVoltage", num(kwp.supplyVoltage, 2));
-    text("kwpOilPressure", num(kwp.oilPressure, 0));
-    text("kwpEstTorque", num(kwp.estTorque, 0));
-    text("kwpClutchDuty", num(kwp.clutchDuty, 0));
-    text("kwpClutchValveCurrent", num(kwp.clutchValveCurrent, 3));
-    text("kwpStatus", data.diagToolActive ? "Paused: an external diagnostic tool was detected."
-      : (kwp.connected ? "Connected" : "Connecting..."));
+    // A tile shows only when this generation reports it (Gen2 has no plate temp,
+    // torque or pump duty; its pump / valve values need the security login).
+    const kwpTile = (id, value, digits) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      const tile = el.closest ? el.closest(".stat-tile") : null;
+      if (tile) tile.style.display = value === undefined ? "none" : "";
+      el.textContent = num(value, digits);
+    };
+    kwpTile("kwpOilTemp", kwp.oilTemp, 1);
+    kwpTile("kwpPlateTemp", kwp.plateTemp, 1);
+    kwpTile("kwpSupplyVoltage", kwp.supplyVoltage, 2);
+    kwpTile("kwpOilPressure", kwp.oilPressure, 0);
+    kwpTile("kwpEstTorque", kwp.estTorque, 0);
+    kwpTile("kwpClutchDuty", kwp.clutchDuty, 0);
+    kwpTile("kwpClutchValveCurrent", kwp.clutchValveCurrent, 2);
+    kwpTile("kwpPumpDuty", kwp.pumpDuty, 0);
+    kwpTile("kwpPumpCurrent", kwp.pumpCurrent, 2);
+    // Gen4 group 3 is the pressure target; Gen2 measures the oil pressure
+    text("kwpOilPressureLabel", kwp.pressureIsTarget === false ? "Oil Pressure" : "Pressure Target");
+    let kwpText = data.diagToolActive ? "Paused: an external diagnostic tool was detected."
+      : (kwp.connected ? "Connected" : "Connecting...");
+    if (!data.diagToolActive && kwp.connected && kwp.canStatus) {
+      // Gen2: brake switch (group 1) + CAN status (group 7D)
+      const cs = kwp.canStatus;
+      const st = (v) => (v === null || v === undefined ? "?" : (v ? "OK" : "no comms"));
+      const brake = kwp.brakeSwitch === null || kwp.brakeSwitch === undefined ? "?" : (kwp.brakeSwitch ? "pressed" : "off");
+      kwpText += ". Brake switch " + brake + ". CAN: engine " + st(cs.engine) + ", ABS " + st(cs.abs) +
+        ", cluster " + st(cs.cluster) + ", steering " + st(cs.steering) +
+        (kwp.loggedIn === false ? ". Pump and valve groups locked (login refused)" : "");
+    }
+    text("kwpStatus", kwpText);
+    // Gen2: a refused security key is saved on the controller
+    const lfBox = document.getElementById("kwpLoginFault");
+    if (lfBox) {
+      const lf = kwp.loginFault;
+      lfBox.hidden = !lf;
+      if (lf) {
+        text("kwpLoginFaultText", "Module answered 7F 27 " + lf.nrc + " to key " + lf.key + " for seed " + lf.seed +
+          " (expected key = seed + 762B).");
+      }
+    }
+  }
+
+  // Ford Kuga (gen 45) live data over Ford KWP. Bar only for the 8V41 DID set
+  // (provisional scale); the 9V4N shows the raw value.
+  const ford = data.ford;
+  const fordDetails = document.getElementById("fordDetails");
+  if (fordDetails) fordDetails.style.display = ford ? "" : "none";
+  if (ford) {
+    const has = (v) => v !== null && v !== undefined;
+    text("fordOilTemp", num(ford.oilTemp, 1));
+    text("fordSupplyV", num(ford.supplyV, 2));
+    text("fordPressure", has(ford.pressureBar) ? num(ford.pressureBar, 2) : num(ford.pressureRaw, 0));
+    text("fordPressureUnit", has(ford.pressureBar) ? "bar" : "raw");
+    text("fordSetpoint", has(ford.setpointBar) ? num(ford.setpointBar, 2) : num(ford.setpointRaw, 0));
+    text("fordSetpointUnit", has(ford.setpointBar) ? "bar" : "raw");
+    text("fordValveCurrent", num(ford.valveCurrent, 3));
+    text("fordPumpCurrent", num(ford.pumpCurrent, 3));
+    text("fordStatus", data.diagToolActive ? "Paused: an external diagnostic tool was detected."
+      : (ford.connected ? "Connected" + (ford.variant ? " (" + ford.variant + ")" : "") + ". Bar scale provisional." : "Connecting..."));
+  }
+
+  // Steering throttle override: how much of the steering reduction the pedal is cancelling
+  const overrideLive = document.getElementById("steeringOverrideLive");
+  if (overrideLive) {
+    overrideLive.textContent = typeof data.steeringThrottleOverride === "number" && steeringThrottleOverrideEnabled
+      ? "Live: the throttle is cancelling " + data.steeringThrottleOverride + "% of the steering reduction." : "";
+  }
+
+  // CAN frames relayed to gauges over ESP-NOW
+  const relayStatus = document.getElementById("canRelayStatus");
+  if (relayStatus) {
+    const r = data.canRelay;
+    relayStatus.textContent = r && typeof r === "object" && r.rate
+      ? `Relaying ${r.fps} frames/s` + (r.lostPerSec ? `, ${r.lostPerSec} lost/s (cap each ID's rate)` : "") +
+        `. ${r.frames} relayed, ${r.lost} lost since boot.`
+      : "";
   }
 
   // Steering signal health (diag tab)
@@ -3554,7 +4935,16 @@ async function saveFrameEdit(bit, on) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ frameEditBit: bit, frameEditOn: on }),
     });
-    if (!response.ok) showNotification("Failed to save frame setting", "error");
+    const ok = !!(response && response.ok);
+    if (!ok) showNotification((response && response.error) || "Failed to save frame setting", "error");
+    // Show what the controller kept: a block the unit needs is switched back on,
+    // a refused change goes back.
+    const data = await fetchJson("/api/settings");
+    if (data && Array.isArray(data.frameBlocks)) {
+      renderFrameBlocks(data.frameBlocks);
+      const kept = data.frameBlocks.find((b) => b.bit === bit);
+      if (ok && kept && !!kept.enabled !== on) showNotification("The controller needs this block, so it stays on", "error");
+    }
   } catch (error) {
     showNotification("Error saving frame setting", "error");
   }
@@ -3625,31 +5015,74 @@ async function maybeOfferSleepSetup(gen, changed = false) {
 // ---- Long Learn (Calibrate > Long Learn) -----------------------------------
 // Drives /api/longlearn/*: polls status while a run is active, renders the
 // tracker + per-block verdicts, keeps the chassis notes on the unit, and
-// exports a plain-text report of the car, calibration, block set and sweeps.
-const LL_PHASE_NAMES = ["Idle", "Reference (all blocks on)", "BPK Adjust (hunting)",
-                        "Testing blocks (one off, point reads)", "Confirmation sweep", "Complete", "Cancelled", "Failed"];
-const LL_RESULT = { 0: ["untested", ""], 1: ["core", "core"], 2: ["needed", "needed"],
-                    3: ["no effect", "removed"], 4: ["affects (higher without)", "harmful"] };
-const LL_SWEEP_KIND = ["reference", "reference points", "block", "final", "bpk"];
-const LL_FAIL = ["", "no Haldex data with all blocks on",
-                 "all blocks on is not a smooth 100% - fix that first, nothing to compare blocks against",
-                 "the two all-on point reads disagree too much (noisy) to judge blocks"];
-// Block-off read for a bit -> " (dev N%)" suffix, or "" if not tested yet.
-function llDev(data, bit) {
+// exports a plain-text report. Since firmware V11: "ours" = the controller's
+// whole frame for that ID, "the car's" = the car's own frame passed through
+// (or none, if the car does not send it).
+const LL_PHASE_NAMES = ["Idle", "All ours (the bench bus)", "All ours - retry (0CQ: Fix Hunting / torque ceiling)",
+                        "Swapping blocks to the car's frame", "Confirmation sweep", "Complete", "Cancelled", "Failed",
+                        "Unknown car IDs"];
+const LL_SWEEP_KIND = ["all ours", "all ours (quick read)", "block", "confirmation", "all ours (retry)", "unknown IDs"];
+const LL_FAIL = ["", "no Haldex feedback with every frame ours",
+                 "with every frame ours (the bench bus) the unit did not reach a smooth full lock, even on the retry - so it is not a missing frame: check the unit, wiring and hydraulics",
+                 "the all-ours held read at 100 % was below full lock - not stable enough to judge the swaps",
+                 "the car moved - Long Learn only runs with the car stopped"];
+const LLST = { BRAKE_CAN: 1, HANDBRAKE_CAN: 2, ABS_CAN: 4, BRAKE_WIRE: 8, HANDBRAKE_WIRE: 16, CHASSIS: 128 };
+
+// The 100 % read of the swap test for a block (or null)
+function llSwapRead(data, bit) {
   const sw = (data.sweeps || []).find((x) => x.kind === 2 && x.bit === bit);
-  return sw ? ` (dev ${sw.dev}%)` : "";
+  return sw && Array.isArray(sw.pts) ? sw.pts[sw.pts.length - 1] : null;
+}
+
+// [text, css class] for a block
+function llVerdict(data, b) {
+  const read = llSwapRead(data, b.bit);
+  const at = read === null ? "" : ` (${read}% with the car's)`;
+  switch (b.result) {
+    case 1: return ["core - ours", "core"];
+    case 2: return [b.carSent === false ? `KEEP OURS - car does not send it${at}` : `KEEP OURS - car's frame cuts the lock${at}`, "needed"];
+    case 3: return [b.carSent === false ? "car does not send it - not needed, off" : `car's frame OK${at}`, "removed"];
+    default: return [b.core ? "core" : (data.phase === 0 ? (b.enabled ? "ours" : "car's") : "queued"), b.core ? "core" : ""];
+  }
+}
+
+function llStateText(st) {
+  if (!st) return "--";
+  if (!(st.flags & LLST.CHASSIS)) return "no car CAN (bench)";
+  const on = [];
+  if (st.flags & LLST.BRAKE_CAN) on.push("brake");
+  if (st.flags & LLST.HANDBRAKE_CAN) on.push("handbrake");
+  if (st.flags & LLST.ABS_CAN) on.push("ABS braking");
+  if (st.flags & LLST.BRAKE_WIRE) on.push("brake (wire)");
+  if (st.flags & LLST.HANDBRAKE_WIRE) on.push("handbrake (wire)");
+  return `${on.length ? on.join(", ") + " on" : "brake / handbrake off"} | ${st.speed} km/h | ${st.rpm} rpm`;
+}
+
+function llUnlistedText(data) {
+  const r = data.unlistedResult || 0, n = data.unlistedSeen || 0;
+  const more = data.unlistedOverflow ? "+" : "";
+  if (r === 0) return "--";
+  if (r === 1) return "none seen";
+  if (r === 2) return `${n}${more} seen - all through together: still full lock, nothing missing`;
+  if (r === 3) return `${(data.unlistedHits || []).map((h) => h.id).join(", ")} cut the lock - held back from the Haldex`;
+  return `${n}${more} seen - together they cut the lock, but no single one does (not narrowed down)`;
 }
 
 function llScoreText(sc) {
   if (!sc) return "--";
-  const eng = sc.engageCF > 100 ? "never engaged" : `engage @CF${sc.engageCF} \u2192 ${sc.engageJump}%`;
-  return `${sc.smooth ? "smooth" : "NOT smooth"} \u00b7 reach ${sc.reach}% \u00b7 max step ${sc.maxStep}% \u00b7 ${eng} \u00b7 score ${sc.score}`;
+  const eng = sc.engageCF > 100 ? "never engaged" : `engage @CF${sc.engageCF} to ${sc.engageJump}%`;
+  return `${sc.smooth ? "smooth" : "NOT smooth"} | reach ${sc.reach}% | max step ${sc.maxStep}% | ${eng}`;
 }
 
 function llFmtElapsed(sec) {
   sec = Math.max(0, Math.floor(sec || 0));
   const m = Math.floor(sec / 60), s = sec % 60;
   return `${m}m ${String(s).padStart(2, "0")}s`;
+}
+
+// The generation a Long Learn run used (0 = no run yet: the current one).
+function longLearnReportGen(settings, ll) {
+  return ll && ll.generation ? ll.generation : settings.haldexGeneration;
 }
 
 function initLongLearn() {
@@ -3661,20 +5094,19 @@ function initLongLearn() {
   const results      = document.getElementById("longLearnResults");
   const btnStart     = document.getElementById("longLearnStart");
   const btnCancel    = document.getElementById("longLearnCancel");
+  const btnClearHeld = document.getElementById("longLearnClearHeld");
   const btnExport    = document.getElementById("longLearnExport");
   const testAll      = document.getElementById("longLearnTestAll");
   const notes        = document.getElementById("longLearnNotes");
   if (!statusText || !btnStart) return;
 
   let pollTimer = null;
-  let lastStatus = null; // last /api/longlearn/status payload (used by export)
 
   function setText(id, v) { const e = document.getElementById(id); if (e) e.textContent = v; }
 
   function renderBlocks(data) {
     if (!results) return;
     const blocks = Array.isArray(data.blocks) ? data.blocks : [];
-    if (blocks.length === 0) { results.innerHTML = ""; return; }
     results.innerHTML = "";
     blocks.forEach((b) => {
       const row = document.createElement("div");
@@ -3683,13 +5115,8 @@ function initLongLearn() {
       name.className = "ll-block-name" + (b.enabled ? "" : " off");
       name.textContent = b.name;
       const tag = document.createElement("span");
-      let cls = "", txt = "";
-      if (data.active && data.currentBit === b.bit) { cls = "testing"; txt = "testing..."; }
-      else {
-        const r = LL_RESULT[b.result] || LL_RESULT[0];
-        txt = r[0] + llDev(data, b.bit); cls = r[1];
-        if (b.result === 0) txt = b.core ? "core" : (data.phase === 0 ? (b.enabled ? "on" : "off") : "queued");
-      }
+      let [txt, cls] = llVerdict(data, b);
+      if (data.active && data.currentBit === b.bit) { cls = "testing"; txt = "car's frame now..."; }
       tag.className = "ll-tag " + cls;
       tag.textContent = txt;
       row.appendChild(name);
@@ -3699,41 +5126,41 @@ function initLongLearn() {
   }
 
   function render(data) {
-    lastStatus = data;
     const running = !!data.active;
+    const done = !running && data.phase >= 5 && data.phase !== 8;
+    const held = Array.isArray(data.heldBack) ? data.heldBack : [];
     btnStart.style.display  = running ? "none" : "";
     btnCancel.style.display = running ? "" : "none";
+    if (btnClearHeld) btnClearHeld.style.display = !running && held.length ? "" : "none";
     if (testAll) testAll.disabled = running;
 
-    const showTracker = running || data.phase >= 5;
     progressWrap.style.display = running ? "" : "none";
-    tracker.style.display = showTracker ? "" : "none";
+    tracker.style.display = running || done ? "" : "none";
 
     const total = data.sweepTotal || 0, idx = data.sweepIdx || 0;
-    const pct = total ? Math.min(100, Math.round((idx / total) * 100)) : 0;
-    progressFill.style.width = pct + "%";
+    progressFill.style.width = (total ? Math.min(100, Math.round((idx / total) * 100)) : 0) + "%";
     progressLbl.textContent = `${idx}/${total} done`;
 
     setText("llPhase", LL_PHASE_NAMES[data.phase] || "--");
-    setText("llSweep", total ? `${Math.min(idx + (running ? 1 : 0), total)} of ${total}` : "--");
+    setText("llSweep", total ? `${Math.min(idx + (running ? 1 : 0), total)} of about ${total}` : "--");
     let testing = "--";
     if (running && data.currentBit >= 0 && Array.isArray(data.blocks)) {
       const b = data.blocks.find((x) => x.bit === data.currentBit);
-      testing = b ? `without ${b.name}` : `bit ${data.currentBit}`;
-    } else if (running && data.phase === 1) {
-      testing = "all blocks on";
-    } else if (running && data.phase === 2) {
-      testing = `BPK packing / torque ceiling (${data.bpkNow} Nm)`;
+      testing = `${b ? b.name : "bit " + data.currentBit}: the car's frame`;
+    } else if (running && (data.phase === 1 || data.phase === 2)) {
+      testing = "every frame ours, every car ID held back";
+    } else if (running && data.phase === 8) {
+      testing = "letting the car's unknown IDs through";
     } else if (running && data.phase === 4) {
-      testing = "final block set";
+      testing = "final set";
     }
     setText("llTesting", testing);
+    setText("llBaseline", llScoreText(data.baseline));
     const isGen5 = data.generation === 50 || data.generation === 52;
-    setText("llFloor", isGen5 ? `${data.floorNow}%` + (data.phase >= 2 ? ` (was ${data.floorStart}%)` : "") : "n/a (Gen5 only)");
-    setText("llBpk", isGen5 ? `${data.bpkNow} Nm, Fix Hunting ${data.fixHunting ? "on" : "off"}` +
-      (data.bpkAdjusted ? ` (was ${data.bpkStart} Nm)` : "") : "n/a (Gen5 only)");
-    setText("llBaseline", llScoreText(data.baseline) +
-      (data.phase >= 3 && data.phase !== 7 ? ` | noise ${data.noise}%, threshold ${data.tol}%` : ""));
+    setText("llFix", isGen5 ? `${data.fixHunting ? "on" : "off"}${data.fixHuntingSet ? " (turned on by the retry, kept)" : ""}, ceiling ${data.bpkNow} Nm` +
+      (data.bpkAdjusted ? ` (was ${data.bpkStart} Nm)` : "") : "n/a (0CQ / VAQ only)");
+    setText("llCarState", llStateText(data.startState));
+    setText("llUnlisted", llUnlistedText(data));
     setText("llElapsed", llFmtElapsed(data.elapsedS));
 
     const cf = data.cf ?? 0, eng = data.eng ?? 0;
@@ -3747,22 +5174,20 @@ function initLongLearn() {
       statusText.textContent = `Long Learn running - ${LL_PHASE_NAMES[data.phase] || ""}`;
       statusText.style.color = "var(--text-dim)";
     } else if (data.phase === 5) {
-      const f = data.final;
-      const kept = (data.blocks || []).filter((b) => b.enabled).length;
-      statusText.textContent = `Long Learn complete \u2713 - ${kept} of ${(data.blocks || []).length} blocks enabled, ` +
-        (isGen5 ? `PWM floor ${data.floorResult}%, ` : "") +
-        (isGen5 && data.bpkAdjusted ? `BPK kept: Fix Hunting ${data.fixHunting ? "on" : "off"}, ceiling ${data.bpkNow} Nm, ` : "") +
-        (data.interaction ? "the no-effect blocks changed the curve when off together, so all were left on, " : "") +
-        `final: ${llScoreText(f)}`;
-      statusText.style.color = f && f.smooth && !data.interaction ? "var(--success)" : "var(--warning)";
+      const kept = (data.blocks || []).filter((b) => b.result === 2).map((b) => b.name);
+      const parts = [kept.length ? `kept ours: ${kept.join(", ")}` : "no extra block needed (every non-core block's car frame is fine)"];
+      if (data.unlistedResult === 3) parts.push(llUnlistedText(data));
+      if (data.interaction) parts.push("but the final set together did not reach full lock, so every block was left ours");
+      statusText.textContent = `Long Learn complete - ${parts.join("; ")}. Final: ${llScoreText(data.final)}`;
+      statusText.style.color = data.final && data.final.smooth && !data.interaction ? "var(--success)" : "var(--warning)";
     } else if (data.phase === 6) {
-      statusText.textContent = "Long Learn cancelled - previous blocks, floor, torque ceiling and learn table put back";
+      statusText.textContent = "Long Learn cancelled - previous blocks, Fix Hunting, torque ceiling, held-back IDs and learn table put back";
       statusText.style.color = "var(--warning)";
     } else if (data.phase === 7) {
-      statusText.textContent = `Long Learn stopped - ${LL_FAIL[data.failReason] || "sweep failed"}. Previous settings restored`;
+      statusText.textContent = `Long Learn stopped - ${LL_FAIL[data.failReason] || "read failed"}. Previous settings restored`;
       statusText.style.color = "var(--danger)";
     } else {
-      statusText.textContent = "Not run yet";
+      statusText.textContent = held.length ? `Not run yet - held back from the Haldex: ${held.join(", ")}` : "Not run yet";
       statusText.style.color = "var(--text-dim)";
     }
     renderBlocks(data);
@@ -3776,11 +5201,8 @@ function initLongLearn() {
     if (!data.active && wasRunning) {
       clearInterval(pollTimer);
       pollTimer = null;
-      // The run changed the mask / floor / learn table - refresh dependents.
+      // The run changed the mask / Fix Hunting / torque ceiling / learn table - refresh dependents.
       refreshFrameBlocks();
-      const esp14Range = document.getElementById("esp14MinFloorRange");
-      const esp14Val = document.getElementById("esp14MinFloorValue");
-      if (esp14Range) { esp14Range.value = data.floorNow; if (esp14Val) esp14Val.textContent = data.floorNow; }
       const bpkRange = document.getElementById("bpkCeilingRange");
       const bpkVal = document.getElementById("bpkCeilingValue");
       if (bpkRange && data.bpkNow) { bpkRange.value = data.bpkNow; if (bpkVal) bpkVal.textContent = data.bpkNow; }
@@ -3816,6 +5238,16 @@ function initLongLearn() {
     statusText.style.color = "var(--warning)";
   });
 
+  if (btnClearHeld) {
+    btnClearHeld.addEventListener("click", async () => {
+      if (!confirm("Let every held-back car ID through to the Haldex again?")) return;
+      const resp = await fetchJson("/api/longlearn/clearheld", { method: "POST" });
+      if (resp && resp.ok) showNotification("Every car ID goes through to the Haldex again");
+      else showNotification((resp && resp.error) || "Could not clear the held-back IDs", "error");
+      poll();
+    });
+  }
+
   if (notes) {
     notes.addEventListener("change", () => saveSetting("longLearnNotes", notes.value.slice(0, 200)));
   }
@@ -3827,7 +5259,7 @@ function initLongLearn() {
       ]);
       if (!settings || !ll) { showNotification("Could not read data for export", "error"); return; }
       const txt = buildLongLearnReport(settings, ll, learn, notes ? notes.value : "");
-      const gen = settings.haldexGeneration;
+      const gen = longLearnReportGen(settings, ll);
       const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
       const blob = new Blob([txt], { type: "text/plain" });
       const a = document.createElement("a");
@@ -3847,64 +5279,85 @@ function initLongLearn() {
   });
 }
 
-// Plain-text report: car notes, calibration, recommended block set (with a
-// ready-to-edit checklist + mask), the sweep log and the stored learn table.
+// Plain-text report: car notes, the car's state, all ours, every block's
+// verdict with the car's bytes vs ours, the unknown car IDs, the read log and
+// the stored learn table.
 function buildLongLearnReport(settings, ll, learn, notesText) {
-  const genSel = document.getElementById("haldexGeneration");
-  const genName = genSel && genSel.selectedOptions[0] ? genSel.selectedOptions[0].textContent : String(settings.haldexGeneration);
-  const isGen5 = settings.haldexGeneration === 50 || settings.haldexGeneration === 52;
+  // the generation the run used (the blocks below are that generation's)
+  const runGen = longLearnReportGen(settings, ll);
+  const genOpt = document.querySelector(`#haldexGeneration option[value="${runGen}"]`);
+  const genName = genOpt ? genOpt.textContent : String(runGen);
   const pad = (v, n) => String(v).padEnd(n);
+  const onOff = (v) => (v ? "on" : "off");
   const L = [];
   L.push("OpenHaldex Edge Long Learn Report");
   L.push("=".repeat(60));
   L.push(`Firmware:   ${settings.FW_VERSION || "--"}`);
-  L.push(`Board:      rev ${settings.boardRev || "?"}`);
+  L.push(`Board:      V${settings.boardVersion || "1.0"}`);
   L.push(`Exported:   ${new Date().toISOString()}`);
-  L.push(`Generation: ${settings.haldexGeneration} (${genName})`);
-  L.push(`Mode:       ${settings.isStandalone ? "Standalone" : "Normal (passthrough)"}`);
+  L.push(`Generation: ${runGen} (${genName})` +
+    (runGen !== settings.haldexGeneration ? ` - now set to ${settings.haldexGeneration}` : ""));
+  L.push(`Run in:     ${ll.runStandalone ? "Standalone" : "Normal (car connected)"}`);
   L.push("");
   L.push("Chassis / car notes:");
   L.push("  " + ((notesText || "").trim() || "(none entered)").replace(/\n/g, "\n  "));
   L.push("");
-  L.push("Calibration:");
-  L.push(`  Lock Calibration (BPK ceiling): ${settings.bpkCeilingNm} Nm`);
-  L.push(`  Launch PWM Floor: ${settings.esp14MinFloorPct} %` +
-         (ll.phase === 5 && isGen5 ? `  (Long Learn: ${ll.floorStart} % -> ${ll.floorResult} %)` : ""));
-  if (ll.phase === 5 && isGen5 && ll.bpkAdjusted) {
-    L.push(`  BPK set by Long Learn (kept): Fix Hunting ${ll.fixHunting ? "on" : "off"}, ceiling ${ll.bpkStart} Nm -> ${ll.bpkNow} Nm`);
-  }
+  L.push("The car when the run started:");
+  L.push(`  ${llStateText(ll.startState)}`);
+  L.push(`  Follow Brake ${onOff(ll.followBrake)}, Follow Handbrake ${onOff(ll.followHandbrake)}, Follow ABS ${onOff(ll.followABS)}`);
+  L.push(`  Fix Hunting ${onOff(ll.fixHunting)}${ll.fixHuntingSet ? " (turned on by the retry and kept)" : ""}, torque ceiling ${ll.bpkNow} Nm` +
+         (ll.bpkAdjusted ? ` (was ${ll.bpkStart} Nm - raised by the retry and kept)` : ""));
   L.push("");
   L.push(`Long Learn: ${LL_PHASE_NAMES[ll.phase] || "--"}` +
-         (ll.phase >= 5 ? `  (${ll.sweepIdx} sweeps, ${llFmtElapsed(ll.elapsedS)}, test-all ${ll.testAll ? "on" : "off"})` : ""));
-  if (ll.phase === 7) L.push(`  Stopped: ${LL_FAIL[ll.failReason] || "sweep failed"}`);
-  if (ll.baseline) L.push(`  Reference (all on): ${llScoreText(ll.baseline)}`);
-  if (ll.final)    L.push(`  Final (kept set):   ${llScoreText(ll.final)}`);
-  if (ll.phase === 5) L.push(`  Reference noise ${ll.noise}%, block threshold ${ll.tol}% (worst of the points CF ${(ll.ptCF || []).join("/")})`);
-  if (ll.interaction) L.push("  INTERACTION: the no-effect blocks changed the curve when off together - all left on");
+         (ll.phase >= 5 && ll.phase !== 8 ? `  (${ll.sweepIdx} reads, ${llFmtElapsed(ll.elapsedS)}, test core blocks ${onOff(ll.testAll)})` : ""));
+  if (ll.phase === 7) L.push(`  STOPPED: ${LL_FAIL[ll.failReason] || "read failed"}`);
+  if (ll.baseline) L.push(`  1. All ours (bench bus):  ${llScoreText(ll.baseline)}`);
+  if (Array.isArray(ll.refPts) && ll.refPts.some((v) => v > 0))
+    L.push(`  2. All ours, quick read: ${ll.refPts.map((v, k) => `@${(ll.ptCF || [])[k]} ${v}%`).join("  ")}`);
+  L.push(`  Full lock = ${ll.reachMin || 90} % or more at CF 100`);
   L.push("");
-  L.push(`Frame blocks (mask ${ll.mask || "--"}) - [x] = enabled. Edit and re-apply under Calibrate > Frame blocks:`);
+  L.push(`3. Blocks - each swapped to the car's frame on its own (mask ${ll.mask || "--"}, [x] = ours now):`);
   (ll.blocks || []).forEach((b) => {
-    const r = LL_RESULT[b.result] || LL_RESULT[0];
-    const verdict = b.result === 0 ? (ll.phase === 0 ? "" : "untested") : r[0];
-    L.push(`  [${b.enabled ? "x" : " "}] ${pad(b.name, 22)} bit ${pad(b.bit, 3)} ${pad(b.core ? "core" : "static", 8)} ${verdict}${llDev(ll, b.bit)}`);
+    const [txt] = llVerdict(ll, b);
+    L.push(`  [${b.enabled ? "x" : " "}] ${pad(b.name, 30)} bit ${pad(b.bit, 3)} ${pad(b.core ? "core" : "", 5)} ${txt}`);
+    if (b.result === 2 || (b.result === 3 && b.carSent)) {
+      if (b.carSent) L.push(`        car's:  ${b.car || "--"}`);
+      L.push(`        ours:   ${b.ours || "--"}`);
+      if (b.state) L.push(`        car:    ${llStateText(b.state)}`);
+    }
   });
   L.push("");
+  L.push(`4. Car IDs with no block: ${llUnlistedText(ll)}`);
+  (ll.unlistedHits || []).forEach((h) => L.push(`  ${h.id}${h.car ? "  car's: " + h.car : ""}`));
+  if (Array.isArray(ll.unlistedIds) && ll.unlistedIds.length) L.push(`  seen: ${ll.unlistedIds.join(" ")}${ll.unlistedOverflow ? " (+ more)" : ""}`);
+  if (Array.isArray(ll.heldBack) && ll.heldBack.length) L.push(`  held back from the Haldex now: ${ll.heldBack.join(", ")}`);
+  L.push("");
+  if (ll.final) L.push(`5. Confirmation (final set): ${llScoreText(ll.final)}`);
+  if (ll.interaction) L.push("  INTERACTION: the final set together did not reach full lock - every block left ours, all-ours table stored");
+  L.push("");
   if (Array.isArray(ll.sweeps) && ll.sweeps.length) {
-    L.push("Sweep log:");
+    L.push("Read log:");
     ll.sweeps.forEach((sw, i) => {
       let what = LL_SWEEP_KIND[sw.kind] || "?";
       if (sw.kind === 2) {
         const b = (ll.blocks || []).find((x) => x.bit === sw.bit);
-        what = `without ${b ? b.name : "bit " + sw.bit}`;
-      } else if (sw.kind === 4) {
-        what = `bpk ${sw.bpk} Nm`;
+        what = `car's ${b ? b.name : "bit " + sw.bit}`;
+      } else if (sw.kind === 5) {
+        what = `${sw.bit} unknown ID${sw.bit === 1 ? "" : "s"} through`;
+      } else if (sw.kind === 4 && sw.bit === 254) {
+        what = `ceiling ${sw.bpk} Nm, held at 100 %`;
       }
-      const pts = Array.isArray(sw.pts) ? sw.pts : null; // point reads, not a curve
-      const verdict = sw.kind === 2 ? ((LL_RESULT[sw.verdict] || ["?"])[0]) : sw.kind === 1 ? "" : (sw.verdict ? "smooth" : "NOT smooth");
-      const dev = sw.kind === 2 || sw.kind === 3 ? ` dev ${pad(sw.dev, 3)} mean ${pad((sw.dMean > 0 ? "+" : "") + sw.dMean, 4)}` : "";
-      L.push(`  #${pad(i + 1, 3)} ${pad(what, 28)} ` + (pts ? pts.map((v, k) => `@${(ll.ptCF || [])[k]} ${pad(v, 4)}`).join("") :
-             `reach ${pad(sw.reach, 4)} step ${pad(sw.maxStep, 3)} engage@${pad(sw.engageCF > 100 ? "--" : sw.engageCF, 3)}->${pad(sw.engageJump, 3)} score ${pad(sw.score, 3)}`) +
-             `${dev}${verdict ? " => " + verdict : ""}`);
+      if (sw.fixHunting) what += ` [FH ${sw.bpk} Nm]`;
+      const pts = Array.isArray(sw.pts) ? sw.pts : null;
+      const body = pts
+        ? pts.map((v, k) => `@${(ll.ptCF || [])[k]} ${pad(v === 255 ? "--" : v, 4)}`).join("")
+        : `reach ${pad(sw.reach, 4)} step ${pad(sw.maxStep, 3)} engage@${pad(sw.engageCF > 100 ? "--" : sw.engageCF, 3)}->${pad(sw.engageJump, 3)}`;
+      let verdict = "";
+      if (sw.kind === 2) verdict = sw.verdict === 2 ? "KEEP OURS" : "car's OK";
+      else if (sw.kind === 5) verdict = sw.verdict ? "full lock" : "CUT";
+      else if (sw.kind === 4 && sw.bit === 254) verdict = sw.verdict ? "full lock" : "short";
+      else if (sw.kind !== 1) verdict = sw.verdict ? "smooth" : "NOT smooth";
+      L.push(`  #${pad(i + 1, 3)} ${pad(what, 34)} ${body}${verdict ? " => " + verdict : ""}`);
     });
     L.push("");
   }
@@ -3946,7 +5399,13 @@ function initBle() {
       return;
     }
     showNotification("Paired phones forgotten, new pairing code - the next phone pairs without it");
-    initStoredSettings(); // refresh the pairing line
+    // Refresh only the pairing line (re-reading every setting would also redraw
+    // the whole page from the controller's values).
+    const d = await fetchJson("/api/settings");
+    if (d) {
+      blePasskeyCache = d.blePasskey;
+      renderBlePairing(d.bleCodeRequired);
+    }
   });
 }
 
@@ -4025,6 +5484,19 @@ function updFetch(url, ms, opts) {
   return fetch(url, o).finally(() => { if (t) clearTimeout(t); });
 }
 
+// This build's partition sizes (src/partitions_4mb.csv). A partition table
+// cannot change over the air, so a release whose images are bigger than these
+// needs a USB flash and is not offered. A release without sizes is offered.
+const UPD_APP_SLOT_BYTES = 0x1C0000;
+const UPD_FS_PART_BYTES = 0x70000;
+function updFitsThisLayout(release) {
+  const fw = release.firmware && release.firmware.size;
+  const fs = release.filesystem && release.filesystem.size;
+  if (fw && fw > UPD_APP_SLOT_BYTES) return false; // firmware too big for the app slot
+  if (fs && fs > UPD_FS_PART_BYTES) return false; // web UI image too big for the LittleFS space
+  return true;
+}
+
 function initUpdateCheck() {
   const $ = (id) => document.getElementById(id);
   const checkBtn = $("updCheckBtn"), installBtn = $("updInstallBtn"), showAll = $("updShowAll"), bridgeBtn = $("updBridgeBtn");
@@ -4063,7 +5535,7 @@ function initUpdateCheck() {
 
   function otaCandidates() {
     if (!index || !Array.isArray(index.releases)) return [];
-    return index.releases.filter((r) => r && r.ota && r.firmware && r.filesystem);
+    return index.releases.filter((r) => r && r.ota && r.firmware && r.filesystem && updFitsThisLayout(r));
   }
 
   function renderPicker() {
@@ -4665,16 +6137,20 @@ const BACKUP_GENERAL_KEYS = [
   "haldexGeneration", "isStandalone", "useCANifAvailable", "broadcastOpenHaldexOverCAN", "disableController",
   "disengageUnderSpeed", "disengageAboveSpeed", "disableThrottle",
   "tcForceMode", "tcForceModeValue", "hazardForceMode", "hazardForceModeValue",
-  "extButtonForceMode", "extBtnForceModeValue", "forceModesPriority", "disableOnboardButton", "disableExternalButton",
-  "followBrake", "invertBrake", "followHandbrake", "invertHandbrake",
-  "fixHunting", "dangerZoneEnabled", "esp14MinFloorPct", "bpkCeilingNm",
+  "extButtonForceMode", "extBtnForceModeValue", "forceModesPriority", "driveModeForce", "driveModeForceValues",
+  "disableOnboardButton", "disableExternalButton",
+  "followBrake", "invertBrake", "followHandbrake", "invertHandbrake", "followABS",
+  "fixHunting", "dangerZoneEnabled", "bpkCeilingNm",
   "slipWheelbaseMm", "slipTrackFrontMm", "slipTrackRearMm", "slipSteeringRatio", "slipMinSpeedRaw",
-  "lockReleaseEnabled", "lockReleaseRampMs", "lockEngageRampMs",
-  "steeringGainEnabled", "steeringGainStartDeg", "steeringGainFullDeg", "steeringGainFloor",
+  "lockReleaseEnabled", "lockReleaseRampMs", "lockReleaseRatePerSec", "lockEngageRampMs",
+  "steeringScaleEnabled", "steeringGainEnabled", "steeringGainStartDeg", "steeringGainFullDeg", "steeringGainFloor",
   "liveDiagEnabled", "ledBrightness",
   "canSleepEnabled", "canSleepAggressive", "benchMode", "lpWakeThresholdFps",
-  "longLearnNotes", "bleEnabled", "espNowEnabled", "espNowControl",
+  "longLearnNotes", "bleEnabled", "espNowEnabled", "espNowControl", "canRelay",
 ];
+// The taper sliders rebuild the steering curve on the controller, so they are
+// left out when the file carries the curve itself (restored exactly, with /api/tune).
+const BACKUP_TAPER_KEYS = ["steeringGainStartDeg", "steeringGainFullDeg", "steeringGainFloor"];
 
 function initBackupRestore() {
   const btnExport = document.getElementById("backupExport");
@@ -4691,6 +6167,7 @@ function initBackupRestore() {
 
   const setStatus = (msg, ok) => { status.textContent = msg; status.style.color = ok ? "var(--success)" : "var(--danger)"; };
   const post = (url, body) => fetchJson(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
   btnExport.addEventListener("click", async () => {
     setStatus("Exporting...", true);
@@ -4698,17 +6175,27 @@ function initBackupRestore() {
       fetchJson("/api/settings"), fetchJson("/api/wifi/ssid"), fetchJson("/api/wifi"), fetchJson("/api/wifi/sta"), fetchJson("/api/maps"),
     ]);
     if (!settings) { setStatus("Export failed - couldn't reach the device", false); return; }
+    // Every generation's frame edits in both modes, the held-back IDs and the
+    // learn table. Firmware without /api/backup: the file has only the
+    // current generation's settings.frameBlocks, as before.
+    const extra = settings.backupLayout ? await fetchJson("/api/backup") : null;
+    if (settings.backupLayout && !extra) { setStatus("Export failed - couldn't read the frame edits / learn table", false); return; }
     const stamp = new Date().toISOString();
-    // The BLE pairing code is shown on the Bluetooth card but must not travel in a backup file.
+    // The BLE pairing code is a password: it is shown on the Bluetooth card but never goes in a file.
     const exportable = Object.assign({}, settings);
     delete exportable.blePasskey;
+    delete exportable.bleCodeRequired; // live state, not a setting
     // On-device map slots (Expert tab > Maps) so a firmware update cannot lose them.
     const mapSlots = [];
     if (slotList && Array.isArray(slotList.slots)) {
       for (const sl of slotList.slots) {
         if (!sl.used) continue;
         const m = await fetchJson("/api/maps/get?index=" + sl.index);
-        if (m && m.ok) mapSlots.push({ index: sl.index, name: m.name, speedArray: m.speedArray, throttleArray: m.throttleArray, lockArray: m.lockArray });
+        if (m && m.ok) {
+          const slot = { index: sl.index, name: m.name, speedArray: m.speedArray, throttleArray: m.throttleArray, lockArray: m.lockArray };
+          if (Array.isArray(m.lockPT)) slot.lockPT = m.lockPT;
+          mapSlots.push(slot);
+        }
       }
     }
     const backup = {
@@ -4720,6 +6207,7 @@ function initBackupRestore() {
       wifi: { ssid: ssidData ? ssidData.ssid : null, passwordSet: !!(pwData && pwData.passwordSet) },
       wifiSta: { ssid: staData && staData.ssid ? staData.ssid : null, passwordSet: !!(staData && staData.passwordSet) },
     };
+    if (extra) backup.extra = extra; // an older page ignores it and uses settings.frameBlocks
     const blob = new Blob([JSON.stringify(backup, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -4728,7 +6216,7 @@ function initBackupRestore() {
     document.body.appendChild(a);
     a.click();
     a.remove();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000); // iOS Safari reads it after the click returns
     setStatus("Exported \u2713 " + stamp, true);
     showNotification("Config exported");
   });
@@ -4746,64 +6234,165 @@ function initBackupRestore() {
       setStatus("Not a valid backup file (bad JSON)", false); fileInput.value = ""; return;
     }
     const s = backup.settings || {};
+    const stopWith = (msg) => { setStatus(msg, false); fileInput.value = ""; };
+    if (backup._product && backup._product !== "OpenHaldex-C6") {
+      stopWith("This file is a " + backup._product + " backup, not OpenHaldex"); return;
+    }
     if (!Array.isArray(s.throttleArray) || !Array.isArray(s.speedArray) || !Array.isArray(s.lockArray)) {
-      setStatus("Backup file is missing the tune table", false); fileInput.value = ""; return;
+      stopWith("Backup file is missing the tune table"); return;
     }
     if (!confirm("Restore settings from " + file.name + (backup._fwVersion ? " (exported from v" + backup._fwVersion + ")" : "") +
       "?\n\nThis replaces the Expert tune, steering scale, frame edits and settings on the controller.")) { fileInput.value = ""; return; }
 
-    // 1. Generation first, so the frame-edit mask below lands on the right table.
-    if (typeof s.haldexGeneration === "number") await post("/api/settings", { haldexGeneration: s.haldexGeneration });
+    // Every step is checked: a refused step stops the import and says why,
+    // instead of reporting "Restored" over a half-done restore.
+    const step = async (what, url, body) => {
+      const r = await post(url, body);
+      if (r && r.ok !== false) return true;
+      stopWith(what + " failed: " + (r && r.error ? r.error : "no answer from the controller") +
+        ". Nothing after this step was restored.");
+      return false;
+    };
 
-    // 2. Tune table (+ steering scale if the backup has it).
+    // What the controller has now: decides the generation order and which WiFi steps are needed.
+    const [cur, curSsid, curSta] = await Promise.all([
+      fetchJson("/api/settings"), fetchJson("/api/wifi/ssid"), fetchJson("/api/wifi/sta"),
+    ]);
+    if (!cur) { stopWith("Couldn't reach the controller"); return; }
+    const newGen = typeof s.haldexGeneration === "number" ? s.haldexGeneration : cur.haldexGeneration;
+    const genChanges = newGen !== cur.haldexGeneration;
+    // Into or out of Volvo P2 (Pre-Facelift) the CAN speed changes and the
+    // controller restarts 2 s later: that generation goes in LAST, and per-bit
+    // frame edits (they belong to the new generation's table) need a second run.
+    const restartsForSpeed = genChanges && canSpeedForGeneration(newGen) !== canSpeedForGeneration(cur.haldexGeneration);
+
+    // 1. Generation first (no restart), so the frame-edit mask lands on the right table.
+    if (genChanges && !restartsForSpeed) {
+      setStatus("Setting the generation...", true);
+      if (!(await step("Setting the generation", "/api/settings", { haldexGeneration: newGen }))) return;
+      const check = await fetchJson("/api/settings");
+      if (!check || check.haldexGeneration !== newGen) {
+        stopWith("This firmware does not know generation " + newGen + " from the backup - update the firmware first"); return;
+      }
+    }
+
+    // 2. Tune table (+ PT cells, steering curve and throttle override if the file has them).
     setStatus("Restoring Expert tune...", true);
     const tune = { throttleArray: s.throttleArray, speedArray: s.speedArray, lockArray: s.lockArray };
-    if (Array.isArray(s.steeringArray) && Array.isArray(s.steeringLockScaleArray)) {
+    if (Array.isArray(s.lockPT)) tune.lockPT = normalisePT(s.lockPT); // older files have none: the unit keeps its PT cells
+    const hasCurve = Array.isArray(s.steeringArray) && Array.isArray(s.steeringLockScaleArray);
+    if (hasCurve) {
       tune.steeringArray = s.steeringArray;
       tune.steeringLockScaleArray = s.steeringLockScaleArray;
     }
-    const tuneResp = await post("/api/tune", tune);
-    if (!tuneResp || !tuneResp.ok) { setStatus("Failed to restore the tune table - is the device reachable?", false); fileInput.value = ""; return; }
+    if (typeof s.steeringThrottleOverrideEnabled === "boolean") tune.steeringThrottleOverrideEnabled = s.steeringThrottleOverrideEnabled;
+    if (typeof s.steeringThrottleOverrideStart === "number" && typeof s.steeringThrottleOverrideFull === "number") {
+      tune.steeringThrottleOverrideStart = s.steeringThrottleOverrideStart;
+      tune.steeringThrottleOverrideFull = s.steeringThrottleOverrideFull;
+    }
+    if (!(await step("Restoring the Expert tune", "/api/tune", tune))) return;
 
-    // 3. General settings.
+    // 3. General settings (generation handled above / below).
     setStatus("Restoring settings...", true);
     const general = {};
-    BACKUP_GENERAL_KEYS.forEach((k) => { if (k in s) general[k] = s[k]; });
-    await post("/api/settings", general);
+    BACKUP_GENERAL_KEYS.forEach((k) => {
+      if (!(k in s) || k === "haldexGeneration") return;
+      if (hasCurve && BACKUP_TAPER_KEYS.includes(k)) return; // the curve above is the exact one
+      general[k] = s[k];
+    });
+    if (!(await step("Restoring the settings", "/api/settings", general))) return;
 
-    // 4. Frame edits for this generation, one bit at a time (that's the API).
-    if (Array.isArray(s.frameBlocks)) {
+    // 4. Frame edits.
+    //  a) file + firmware with /api/backup: every generation's masks in both
+    //     modes, the held-back IDs and the learn table in one request. They do
+    //     not depend on the selected generation, so this works before a
+    //     CAN-speed restart too.
+    //  b) otherwise (an older file, or older firmware): the current
+    //     generation, one bit at a time, as before.
+    const extraOk = !!(backup.extra && cur.backupLayout);
+    // A file from before V11 (no backupLayout) holds the old default masks: replaying
+    // them would switch blocks V11 turned off (0CQ ESP_19, Gen4 Bremse_3) back on.
+    const preV11File = !s.backupLayout;
+    let extraNote = "";
+    if (extraOk) {
+      setStatus("Restoring frame edits and the learn table...", true);
+      if (!(await step("Restoring frame edits / learn table", "/api/backup", backup.extra))) return;
+    } else if (backup.extra) {
+      extraNote = " This firmware can't take the other generations' frame edits, held-back IDs or learn table - update it and import again for those.";
+    }
+    if (!extraOk && preV11File && Array.isArray(s.frameBlocks) && s.frameBlocks.length > 0) {
+      extraNote += " Frame blocks were not restored from this older file: the controller keeps its own.";
+    }
+    const frameEditsLater = !extraOk && !preV11File && restartsForSpeed && Array.isArray(s.frameBlocks) && s.frameBlocks.length > 0;
+    if (!extraOk && !preV11File && Array.isArray(s.frameBlocks) && !restartsForSpeed) {
+      setStatus("Restoring frame edits...", true);
       for (const fb of s.frameBlocks) {
         if (typeof fb.bit === "number" && typeof fb.enabled === "boolean") {
-          await post("/api/settings", { frameEditBit: fb.bit, frameEditOn: fb.enabled });
+          if (!(await step("Restoring frame edit " + fb.bit, "/api/settings", { frameEditBit: fb.bit, frameEditOn: fb.enabled }))) return;
         }
       }
     }
 
     // 4b. Expert map slots (older backups have none).
-    if (Array.isArray(backup.mapSlots)) {
+    if (Array.isArray(backup.mapSlots) && backup.mapSlots.length) {
       setStatus("Restoring map slots...", true);
       for (const m of backup.mapSlots) {
         if (m && typeof m.index === "number" && m.name) {
-          await post("/api/maps/save", { index: m.index, name: m.name, speedArray: m.speedArray, throttleArray: m.throttleArray, lockArray: m.lockArray });
+          const body = { index: m.index, name: m.name, speedArray: m.speedArray, throttleArray: m.throttleArray, lockArray: m.lockArray };
+          if (Array.isArray(m.lockPT)) body.lockPT = m.lockPT;
+          if (!(await step("Restoring map slot " + (m.index + 1), "/api/maps/save", body))) return;
         }
       }
     }
 
-    // 5. WiFi identity (names only - passwords are never in the file).
+    // 5. WiFi names (passwords are never in the file), only where they differ:
+    // a changed name restarts the WiFi, and re-sending the home WiFi name with
+    // no password would wipe the password the unit already has. With a
+    // CAN-speed restart coming these wait for the second run as well.
     const wifi = backup.wifi || {};
-    if (wifi.ssid) await post("/api/wifi/ssid", { ssid: wifi.ssid });
     const wifiSta = backup.wifiSta || {};
-    if (wifiSta.ssid) await post("/api/wifi/sta", { ssid: wifiSta.ssid, password: "" });
+    const staChanges = !restartsForSpeed && !!wifiSta.ssid && !(curSta && curSta.ssid === wifiSta.ssid);
+    const apChanges = !restartsForSpeed && !!wifi.ssid && !(curSsid && curSsid.ssid === wifi.ssid);
+    if (staChanges) {
+      setStatus("Setting the home WiFi name...", true);
+      if (!(await step("Setting the home WiFi name", "/api/wifi/sta", { ssid: wifiSta.ssid, password: "" }))) return;
+      if (apChanges) { // the WiFi restarts now (same AP name, the phone rejoins): wait for it
+        setStatus("WiFi restarting - waiting for the controller...", true);
+        await wait(2500);
+        let back = false;
+        for (let i = 0; i < 10 && !back; i++) {
+          back = !!(await fetchJson("/api/wifi/ssid"));
+          if (!back) await wait(1500);
+        }
+        if (!back) { stopWith("Settings restored, but the controller didn't come back after the WiFi restart - set the WiFi name by hand"); return; }
+      }
+    }
+    // a new AP name drops this phone off the controller's WiFi: always the last step
+    if (apChanges) setStatus("Setting the WiFi name - rejoin the controller's WiFi under its new name...", true);
+    if (apChanges && !(await step("Setting the WiFi name", "/api/wifi/ssid", { ssid: wifi.ssid }))) return;
 
-    const needsApPw = !!(wifi.passwordSet && pwSection);
-    const needsStaPw = !!(wifiSta.passwordSet && staPwSection);
+    // 6. A CAN-speed generation change last: the controller restarts on it.
+    if (restartsForSpeed) {
+      // settings are saved every 2 s: let that run once so the steps above are in flash before the restart
+      setStatus("Saving before the restart...", true);
+      await wait(3000);
+      // keepLearnTable: the learn table restored in step 4 belongs to newGen - a generation change otherwise clears it
+      if (!(await step("Setting the generation", "/api/settings", { haldexGeneration: newGen, keepLearnTable: extraOk }))) return;
+    }
+
+    const needsApPw = !!(apChanges && wifi.passwordSet && pwSection);
+    const needsStaPw = !!(staChanges && wifiSta.passwordSet && staPwSection);
     if (needsApPw) pwSection.style.display = "";
     if (needsStaPw) staPwSection.style.display = "";
+    const restartNote = restartsForSpeed
+      ? " The controller is restarting for the new CAN speed - once it's back, import the same file again to finish" +
+        (frameEditsLater ? " (frame edits and WiFi names)." : " (WiFi names).")
+      : "";
+    const doneNote = restartNote + extraNote;
     if (needsApPw || needsStaPw) {
-      setStatus("Tune + settings restored \u2713. Enter the password(s) below to finish.", true);
+      setStatus("Tune + settings restored \u2713. Enter the password(s) below to finish." + doneNote, true);
     } else {
-      setStatus("Restored \u2713 - reload the page to see the new values.", true);
+      setStatus("Restored \u2713 - reload the page to see the new values." + doneNote, true);
       showNotification("Config imported");
     }
     fileInput.value = "";

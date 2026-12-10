@@ -16,7 +16,7 @@
 // offset 8 of block 0 (verified against mklittlefs output for this project).
 #define OTA_LITTLEFS_MAGIC_OFFSET 8
 
-static inline bool ota_image_is_littlefs(const uint8_t *data, size_t len) {
+static inline bool otaImageIsLittlefs(const uint8_t *data, size_t len) {
   static const char magic[8] = {'l', 'i', 't', 't', 'l', 'e', 'f', 's'};
   if (data == nullptr || len < OTA_LITTLEFS_MAGIC_OFFSET + 8) return false;
   for (int i = 0; i < 8; i++) {
@@ -30,7 +30,7 @@ typedef enum {
   OTA_KIND_APP,         // bare firmware.bin -> dual-slot app OTA
   OTA_KIND_FS,          // bare littlefs.bin -> filesystem partition
   OTA_KIND_MERGED,      // firmware-merged.bin -> split into app + fs regions
-} ota_upload_kind_t;
+} otaUploadKind_t;
 
 // Classify an upload from its first chunk plus the declared upload size.
 // appMax:    size of one app (OTA) partition - a bare firmware.bin can never
@@ -42,10 +42,10 @@ typedef enum {
 //            truncated/wrong file and gets rejected.
 // contentLength is the HTTP Content-Length (file plus a little multipart
 // framing), which only ever over-states the file size slightly.
-static inline ota_upload_kind_t ota_classify_upload(const uint8_t *data, size_t len,
-                                                    size_t contentLength,
-                                                    size_t appMax, size_t mergedMin) {
-  if (ota_image_is_littlefs(data, len)) return OTA_KIND_FS;
+static inline otaUploadKind_t otaClassifyUpload(const uint8_t *data, size_t len,
+                                                size_t contentLength,
+                                                size_t appMax, size_t mergedMin) {
+  if (otaImageIsLittlefs(data, len)) return OTA_KIND_FS;
   if (data != nullptr && len > 0 && data[0] == OTA_ESP_IMAGE_MAGIC) {
     if (contentLength <= appMax) return OTA_KIND_APP;
     if (contentLength >= mergedMin) return OTA_KIND_MERGED;
@@ -57,9 +57,9 @@ static inline ota_upload_kind_t ota_classify_upload(const uint8_t *data, size_t 
 // region [regionStart, regionEnd). Returns the number of overlapping bytes;
 // when non-zero, *srcOff is the offset into the chunk buffer and *dstOff the
 // offset into the region where those bytes belong.
-static inline size_t ota_region_overlap(size_t chunkStart, size_t chunkLen,
-                                        size_t regionStart, size_t regionEnd,
-                                        size_t *srcOff, size_t *dstOff) {
+static inline size_t otaRegionOverlap(size_t chunkStart, size_t chunkLen,
+                                      size_t regionStart, size_t regionEnd,
+                                      size_t *srcOff, size_t *dstOff) {
   size_t chunkEnd = chunkStart + chunkLen;
   size_t lo = (chunkStart > regionStart) ? chunkStart : regionStart;
   size_t hi = (chunkEnd < regionEnd) ? chunkEnd : regionEnd;

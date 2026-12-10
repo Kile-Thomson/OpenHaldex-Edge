@@ -1,10 +1,122 @@
 #include <OpenHaldexC6_Calculations.h>
 #include <OpenHaldexC6_tasks.h>
 #include <math.h> // tanf/sqrtf/fabsf for the per-corner slip geometry
-#include <cstdlib> // malloc/free for http_body_alloc
+#include <cstdlib> // malloc/free for httpBodyAlloc
 #include <cstring> // memset/memcpy for the request-body buffer helpers
-#include <cstdint> // SIZE_MAX for the overflow guard in http_body_alloc
+#include <cstdint> // SIZE_MAX for the overflow guard in httpBodyAlloc
 
+// ---- Defines -------------------------------------------------------------------
+
+// PT on/off with hysteresis (V11.00.12): on at >= 55 % PT share, off at <= 45 %,
+// and at least 250 ms in a state before it may change again - so a car sitting on
+// the boundary between a PT cell and a number cell doesn't flick between the
+// car's frames and ours every cycle. Called from stockEffective(), which runs in
+// the CAN task, the frame task and the web task, so the state sits behind a lock.
+#define EXPERT_PT_ON_SHARE 0.55f
+#define EXPERT_PT_OFF_SHARE 0.45f
+#define EXPERT_PT_DWELL_MS 250
+// ---- Gen2 (7H0907554 / 1K0907554B) demand bytes (V11.00.0) ----
+// OEM code (documents/haldex-binaries/leaf_trace/spec_gen2_7h0.md §2.3): Bremse_4
+// (0x2A0) byte 0 is a CEILING on the clutch request - it can only pull the
+// request DOWN. So the rest of the bus has to ask for at least as much lock as
+// the lock request: Motor_1 inner torque (b1) and pedal (b5) at maximum, loss torque
+// (b6) at 0, and in standalone a little front-wheel slip on Bremse_3. Then the
+// lock request byte alone sets how much the clutch closes (0x7F = open .. 0xFD = full).
+// 1K0 note: same frames we send; but the 1K0 uses 0x540 instead of 0x440 as its final-request
+// scale, so its full-valve byte (0xEA vs 0xD6), its read-back top (~0xEC vs ~0xD7) and its 0x2C0 DLC
+// (4 vs 8) differ [REA audit_gen2_7h0 #60/#61/F3] - covered by one shared range (gen2LockRequestByte, GEN2_REQUEST_FULL).
+// Demand bytes [KM Motor_1.inneres_Motor_Moment / Fahrpedalwert_oder_Drosselklapp / Bremse_3.Radgeschw__VL/VR]
+// [REA audit_gen2_7h0 #34/#36/#45/#52: the request E3F6 = min(base, E2A4, E34A ceiling, E2D2) - demand must exceed the ceiling].
+#define GEN2_BREMSE4_BLOCK_BIT 5 // Bremse_4 (0x2A0) bit in the Gen2 frameEditBlocks rows
+// ---- Gen1 (02D900554B) lock request (V11.00.0) ----
+// OEM code (documents/haldex-binaries/leaf_trace/spec_gen1_02d.md §2): the 02D
+// works out its own clutch request from Motor_1 (torque, pedal, rpm), its
+// tables and the wheel speeds. Bremse_4 (0x2A0) byte 0 is then a CEILING on that
+// request, applied at the very end:  ceiling = (byte0 - 0x80) x 192.
+//   0x7F        -> ceiling 0, clutch forced open straight away (no ramp)
+//   0x81..0xC9  -> straight-line partial lock, 0xA5 = about 50 %
+//   0xCA..0xFF  -> above the biggest request the unit ever makes = full lock
+//   0x00..0x7E  -> no ceiling at all
+// So the ceiling only works as a lock request while Motor_1 asks for MAXIMUM demand.
+// [KM Bremse_4.ABS_Vorgabewert_mitte_Kupplungs (3,-381) Nm/min - DBC scale not what the unit does]
+// [REA audit_gen1_02d #57/#58/#68: 0x7F -> 0, 0x80 -> [0x6356] = 19, >0x80 -> (b0-0x80) x 192, <0x7F none; no timeout (#12)]
+#define GEN1_BREMSE4_BLOCK_BIT 4   // frameEditBlocks Gen1 bit for Bremse_4 (0x2A0)
+
+// ---- Statics -------------------------------------------------------------------
+
+static portMUX_TYPE expertPtMux = portMUX_INITIALIZER_UNLOCKED;
+static bool expertPt = false;
+static uint32_t expertPtChangedMs = 0;
+
+// Last throttle override worked out (0-100 %), kept for the web page's live display.
+static float steerThrottleOverride = 0.0f;
+
+// Scale a lock target by the steering-angle curve. Applied to lock-producing
+// modes only (not Stock passthrough or FWD).
+// Telemetry captured for the UI engagement-split display: last requested
+// (pre-scale) and applied (post-scale) lock, and whether scaling ran this cycle.
+static float steerRequested = 0.0f;
+static float steerApplied = 0.0f;
+static bool steerAppliedFlag = false;
+
+// ---- Small helpers -------------------------------------------------------------
+
+// True when none of the three settings is holding lock off.
+static bool lockEnabled()
+{
+  return (lockGateBlocking() == 0);
+}
+
+// The mode actually in use right now: a force trigger wins over the selected mode.
+static int modeInUse()
+{
+  const int forced = getForcedModeValue();
+  return (forced >= 0) ? forced : (int)state.mode;
+}
+
+// How much of the steering-angle lock reduction the throttle cancels (0-100 %).
+// 0 = full steering reduction (light throttle, turn-in agility).
+// 100 = no steering reduction (hard acceleration or counter-steering - hold full lock).
+// In between it rises in a straight line from the start % to the full %.
+static float getSteeringThrottleOverride()
+{
+  if (!steeringThrottleOverrideEnabled)
+  {
+    return 0.0f; // feature off: the steering curve works as before
+  }
+
+  float throttle = receivedPedalValue;                      // pedal position, % (0 when chassis CAN is lost)
+  float startPercent = (float)steeringThrottleOverrideStart; // pedal % where the override starts
+  float fullPercent = (float)steeringThrottleOverrideFull;   // pedal % where the override is complete
+
+  if (throttle <= startPercent)
+  {
+    return 0.0f; // light throttle: no override, keep the steering reduction
+  }
+  if (throttle >= fullPercent)
+  {
+    return 100.0f; // hard on the throttle: cancel the steering reduction completely
+  }
+
+  float range = fullPercent - startPercent; // always above 0 here (throttle is between the two)
+  return (throttle - startPercent) * 100.0f / range;
+}
+
+// Look up the learn table: the smallest correction factor (0-100) whose learned
+// engagement reaches the wanted engagement. If nothing the sweep learned gets
+// there, the first CF that gave the most engagement (lookupLearnCorrectionFactor).
+static uint8_t learnTableCorrectionFactor(uint8_t wantedEngagement)
+{
+  return lookupLearnCorrectionFactor(haldexLearnTable, wantedEngagement);
+}
+
+// True when the Haldex is getting our Bremse_4 lock request byte: the Bremse_4 block
+// is on, so we send the whole frame ourselves (both modes since V11.00.7 - the
+// lock request no longer depends on the car sending a 0x2A0 for us to edit).
+static bool gen2LockRequestOnBus()
+{
+  return frameEditEnabled(FE_GEN_2, GEN2_BREMSE4_BLOCK_BIT);
+}
 // Geometry-compensated per-corner slip. Adopted from OpenHaldex-Edge by Rekt
 // (Kile Thomson) - https://github.com/Kile-Thomson/OpenHaldex-Edge - see
 // THIRD_PARTY_NOTICES.md. At steering road-wheel angle delta,
@@ -14,29 +126,29 @@
 // four geometric radii, turn them into expected speeds sharing the measured
 // mean, and report each corner's fractional excess as slip. On a straight this
 // reduces to "speed vs. the average of the others" with no special-casing.
-bool compute_corner_slip(const uint16_t wheel_raw[4], int16_t steer_wheel_tenths,
-                         float steering_ratio, uint16_t wheelbase_mm,
-                         uint16_t track_front_mm, uint16_t track_rear_mm,
-                         uint16_t min_speed_raw, int8_t slip_out[4])
+bool computeCornerSlip(const uint16_t wheelRaw[4], int16_t steerWheelTenths,
+                         float steeringRatio, uint16_t wheelbaseMm,
+                         uint16_t trackFrontMm, uint16_t trackRearMm,
+                         uint16_t minSpeedRaw, int8_t slipOut[4])
 {
-  slip_out[0] = slip_out[1] = slip_out[2] = slip_out[3] = 0;
+  slipOut[0] = slipOut[1] = slipOut[2] = slipOut[3] = 0;
 
-  if (wheelbase_mm == 0 || track_front_mm == 0 || track_rear_mm == 0 ||
-      steering_ratio < 1.0f)
+  if (wheelbaseMm == 0 || trackFrontMm == 0 || trackRearMm == 0 ||
+      steeringRatio < 1.0f)
     return false;
 
-  const uint32_t sum_raw =
-      (uint32_t)wheel_raw[0] + wheel_raw[1] + wheel_raw[2] + wheel_raw[3];
-  const float mean_actual = sum_raw * 0.25f;
-  if (mean_actual < (float)min_speed_raw || mean_actual <= 0.0f)
+  const uint32_t sumRaw =
+      (uint32_t)wheelRaw[0] + wheelRaw[1] + wheelRaw[2] + wheelRaw[3];
+  const float meanActual = sumRaw * 0.25f;
+  if (meanActual < (float)minSpeedRaw || meanActual <= 0.0f)
     return false;
 
-  const float L = (float)wheelbase_mm;
-  const float half_tf = (float)track_front_mm * 0.5f;
-  const float half_tr = (float)track_rear_mm * 0.5f;
+  const float L = (float)wheelbaseMm;
+  const float halfTf = (float)trackFrontMm * 0.5f;
+  const float halfTr = (float)trackRearMm * 0.5f;
 
-  const float delta_deg = ((float)steer_wheel_tenths * 0.1f) / steering_ratio;
-  const float delta = fabsf(delta_deg) * (float)M_PI / 180.0f;
+  const float deltaDeg = ((float)steerWheelTenths * 0.1f) / steeringRatio;
+  const float delta = fabsf(deltaDeg) * (float)M_PI / 180.0f;
 
   float rad[4]; // [FL, FR, RL, RR]
   const float kStraight = 0.0005f;
@@ -47,50 +159,50 @@ bool compute_corner_slip(const uint16_t wheel_raw[4], int16_t steer_wheel_tenths
   else
   {
     float R = L / tanf(delta);
-    const float min_R = (half_tf > half_tr ? half_tf : half_tr) + 1.0f;
-    if (R < min_R)
-      R = min_R;
+    const float minRadius = (halfTf > halfTr ? halfTf : halfTr) + 1.0f;
+    if (R < minRadius)
+      R = minRadius;
 
-    const float r_rear_inner = R - half_tr;
-    const float r_rear_outer = R + half_tr;
-    const float r_front_inner = sqrtf(L * L + (R - half_tf) * (R - half_tf));
-    const float r_front_outer = sqrtf(L * L + (R + half_tf) * (R + half_tf));
+    const float rRearInner = R - halfTr;
+    const float rRearOuter = R + halfTr;
+    const float rFrontInner = sqrtf(L * L + (R - halfTf) * (R - halfTf));
+    const float rFrontOuter = sqrtf(L * L + (R + halfTf) * (R + halfTf));
 
-    if (delta_deg > 0.0f)
+    if (deltaDeg > 0.0f)
     {
       // Turning right: right-side wheels are inner (shorter radius, slower).
-      rad[0] = r_front_outer; // FL
-      rad[1] = r_front_inner; // FR
-      rad[2] = r_rear_outer;  // RL
-      rad[3] = r_rear_inner;  // RR
+      rad[0] = rFrontOuter; // FL
+      rad[1] = rFrontInner; // FR
+      rad[2] = rRearOuter;  // RL
+      rad[3] = rRearInner;  // RR
     }
     else
     {
-      rad[0] = r_front_inner; // FL
-      rad[1] = r_front_outer; // FR
-      rad[2] = r_rear_inner;  // RL
-      rad[3] = r_rear_outer;  // RR
+      rad[0] = rFrontInner; // FL
+      rad[1] = rFrontOuter; // FR
+      rad[2] = rRearInner;  // RL
+      rad[3] = rRearOuter;  // RR
     }
   }
 
-  const float mean_rad = (rad[0] + rad[1] + rad[2] + rad[3]) * 0.25f;
-  if (mean_rad <= 0.0f)
+  const float meanRad = (rad[0] + rad[1] + rad[2] + rad[3]) * 0.25f;
+  if (meanRad <= 0.0f)
     return false;
 
   for (int i = 0; i < 4; i++)
   {
-    const float expected = mean_actual * (rad[i] / mean_rad);
+    const float expected = meanActual * (rad[i] / meanRad);
     if (expected <= 0.0f)
     {
-      slip_out[i] = 0;
+      slipOut[i] = 0;
       continue;
     }
-    float slip_pct = ((float)wheel_raw[i] / expected - 1.0f) * 100.0f;
-    if (slip_pct > 127.0f)
-      slip_pct = 127.0f;
-    else if (slip_pct < -100.0f)
-      slip_pct = -100.0f;
-    slip_out[i] = (int8_t)(slip_pct < 0.0f ? slip_pct - 0.5f : slip_pct + 0.5f);
+    float slipPct = ((float)wheelRaw[i] / expected - 1.0f) * 100.0f;
+    if (slipPct > 127.0f)
+      slipPct = 127.0f;
+    else if (slipPct < -100.0f)
+      slipPct = -100.0f;
+    slipOut[i] = (int8_t)(slipPct < 0.0f ? slipPct - 0.5f : slipPct + 0.5f);
   }
   return true;
 }
@@ -102,105 +214,80 @@ bool compute_corner_slip(const uint16_t wheel_raw[4], int16_t steer_wheel_tenths
 // under-speed cut-off. A bound of 0 means that side of the window is disabled.
 // Expert mode used to bypass this entirely (its map has its own speed axis);
 // it is now gated too, matching the UI hint "disable ANY lock below...".
-
-// Speed-disengage gate. See include/OpenHaldexC6_Calculations.h for the full
-// rationale. Lock is permitted only while speed is at or above the lower bound
-// AND at or below the upper bound; a bound of 0 disables that side.
-bool speed_disengage_ok(uint16_t speed, uint16_t disengage_under, uint16_t disengage_above)
+//
+// lockGateBlocking() says WHICH of the three settings is holding lock off
+// right now (LOCK_GATE_* bits, 0 = none), so the dashboard can name it.
+// lockEnabled() is built on it, so the reason shown can never disagree with
+// what the lock maths actually did. Same tests as before (V10.00.2, from PR #54
+// by Luca C: a Gen5 0AY owner saw "FWD in every mode" with only "Target: 0%"
+// on screen, caused by an old Disengage Under Speed setting).
+uint8_t lockGateBlocking()
 {
-  bool above_lower = (disengage_under == 0) || (speed >= disengage_under);
-  bool below_upper = (disengage_above == 0) || (speed <= disengage_above);
-  return above_lower && below_upper;
-}
+  uint8_t blocking = 0; // no gate blocking yet
 
-// Hysteretic speed-disengage gate. See include/OpenHaldexC6_Calculations.h for
-// the full rationale. Sharp entry, deadband exit; hysteresis 0 reduces exactly to
-// speed_disengage_ok. The `speed + hysteresis` form (rather than
-// `speed >= disengage_under - hysteresis`) keeps the arithmetic in unsigned range
-// so a small bound can never underflow, and the upper cast prevents u16 overflow.
-bool disengage_gate_hysteresis(uint16_t speed, uint16_t disengage_under, uint16_t disengage_above,
-                               uint16_t hysteresis, bool currently_enabled)
-{
-  // Not yet engaged: entry is sharp, exactly the nominal band.
-  if (!currently_enabled)
+  // Minimum Throttle Before Lock: 0 = off, otherwise throttle must reach it
+  if (state.pedalThreshold != 0 && int(receivedPedalValue) < state.pedalThreshold)
   {
-    return speed_disengage_ok(speed, disengage_under, disengage_above);
+    blocking = blocking | LOCK_GATE_THROTTLE;
   }
 
-  // Already engaged: hold until speed moves `hysteresis` past a bound.
-  bool above_lower = (disengage_under == 0) ||
-                     ((uint32_t)speed + hysteresis >= disengage_under);
-  bool below_upper = (disengage_above == 0) ||
-                     (speed <= (uint32_t)disengage_above + hysteresis);
-  return above_lower && below_upper;
-}
-
-// Integrating debounce for a force-mode CAN flag. See
-// include/OpenHaldexC6_Calculations.h for the full rationale. A raw edge must
-// persist for `threshold` consecutive disagreeing frames before it is accepted;
-// any agreeing frame resets the counter, so a blip must be sustained. threshold
-// <= 1 accepts every edge immediately, reducing to today's undebounced bitRead.
-bool debounce_force_flag(bool raw, bool debounced, uint8_t &counter, uint8_t threshold)
-{
-  // Raw agrees with the accepted state: nothing pending, drop the counter.
-  if (raw == debounced)
+  // Disengage Under Speed: 0 = off, otherwise no lock below it (car parks)
+  if (disengageUnderSpeed != 0 && receivedVehicleSpeed < disengageUnderSpeed)
   {
-    counter = 0;
-    return debounced;
+    blocking = blocking | LOCK_GATE_UNDER_SPEED;
   }
 
-  // Raw disagrees. threshold <= 1 accepts the edge on the first frame (no-op).
-  if (threshold <= 1)
+  // Disengage Above Speed: 0 = off, otherwise no lock above it (motorways)
+  if (disengageAboveSpeed != 0 && receivedVehicleSpeed > disengageAboveSpeed)
   {
-    counter = 0;
-    return raw;
+    blocking = blocking | LOCK_GATE_ABOVE_SPEED;
   }
 
-  // Count consecutive disagreeing frames; flip once the edge has held long enough.
-  if (++counter >= threshold)
+  // Follow Handbrake (V11.00.0): handbrake pulled -> clutch open, as the Haldex
+  // does on its own. Needed because our lock request outranks the unit's own
+  // brake + handbrake handling on the direct-lock request units.
+  if (handbrakeForHaldex())
   {
-    counter = 0;
-    return raw;
+    blocking = blocking | LOCK_GATE_HANDBRAKE;
   }
-  return debounced;
-}
 
-// Strictly-ascending axis check for the expert-map interpolation.
-// See include/OpenHaldexC6_Calculations.h.
-bool is_strictly_ascending_u16(const uint16_t* arr, uint8_t count)
-{
-  for (uint8_t i = 1; i < count; i++)
+  // Follow ABS (V11.00.0, default on): ABS braking -> clutch open, the Haldex's own ABS protection
+  if (absBrakingForHaldex())
   {
-    if (arr[i] <= arr[i - 1])
-    {
-      return false;
-    }
+    blocking = blocking | LOCK_GATE_ABS;
   }
-  return true;
+
+  return blocking;
 }
 
-
-static inline bool lock_enabled()
+// The gate reason the dashboard shows for the mode in use (force triggers
+// already applied by the caller). Stock and FWD ask for no lock on purpose, and
+// an Expert PT area is Stock, so those never report a reason: 0. Otherwise
+// lockGateBlocking().
+uint8_t lockGateReport(int modeInUse, bool expertPt)
 {
-  const bool throttle_ok = (state.pedal_threshold == 0) || (int(received_pedal_value) >= state.pedal_threshold);
-  // Lock is allowed only within the window [disengageUnderSpeed, disengageAboveSpeed]
-  // (a 0 bound disables that side). Pure seam: speed_disengage_ok().
-  const bool speed_ok = speed_disengage_ok(received_vehicle_speed, disengageUnderSpeed, disengageAboveSpeed);
-  return throttle_ok && speed_ok;
+  if (modeInUse == MODE_STOCK || modeInUse == MODE_FWD || expertPt)
+  {
+    return 0;
+  }
+  return lockGateBlocking();
 }
 
-static float get_expert_lock_target()
+// 2D throttle/speed map lookup at the live point. lockOut = the blended lock %
+// from the NUMBER cells only (PT cells left out and the rest re-weighted, so the
+// lock still fades smoothly up to the edge of a PT area). ptShareOut = how much
+// of the blend (0..1) sits on PT cells - expertPtActive() decides PT from it.
+static void expertMapLookup(float *lockOut, float *ptShareOut)
 {
-  // 2D throttle/speed map - interpolation between arrays.  Result is an (int) of float of requested lock percentage
-  float throttle = received_pedal_value;
+  float throttle = receivedPedalValue;
   throttle = constrain(throttle, 0, 100); // fix throttle from 0-100
 
-  float speed = received_vehicle_speed; // fix speed from 0-300 kmh (should be plenty)
+  float speed = receivedVehicleSpeed; // fix speed from 0-300 kmh (should be plenty)
   speed = constrain(speed, 0, 300);
 
   uint8_t t0 = 0; // index for throttle array
   uint8_t t1 = 0; // index for throttle array
-  float t_ratio = 0;
+  float tRatio = 0;
 
   if (throttle >= throttleArray[throttleArrayCount - 1])
   {
@@ -216,7 +303,7 @@ static float get_expert_lock_target()
         t0 = i;
         t1 = i + 1;
         float denom = (float)throttleArray[t1] - (float)throttleArray[t0];    // calculate ratio for interpolation - handle divide by zero just in case
-        t_ratio = (denom > 0) ? ((throttle - throttleArray[t0]) / denom) : 0; // if denom is zero, just use t0 value (ratio of 0), otherwise calculate ratio between t0 and t1
+        tRatio = (denom > 0) ? ((throttle - throttleArray[t0]) / denom) : 0; // if denom is zero, just use t0 value (ratio of 0), otherwise calculate ratio between t0 and t1
         break;
       }
     }
@@ -224,7 +311,7 @@ static float get_expert_lock_target()
 
   uint8_t s0 = 0; // index for speed array
   uint8_t s1 = 0; // index for speed array
-  float s_ratio = 0;
+  float sRatio = 0;
 
   if (speed >= speedArray[speedArrayCount - 1])
   {
@@ -240,105 +327,95 @@ static float get_expert_lock_target()
         s0 = i;
         s1 = i + 1;
         float denom = (float)speedArray[s1] - (float)speedArray[s0];    // calculate ratio for interpolation - handle divide by zero just in case
-        s_ratio = (denom > 0) ? ((speed - speedArray[s0]) / denom) : 0; // if denom is zero, just use s0 value (ratio of 0), otherwise calculate ratio between s0 and s1
+        sRatio = (denom > 0) ? ((speed - speedArray[s0]) / denom) : 0; // if denom is zero, just use s0 value (ratio of 0), otherwise calculate ratio between s0 and s1
         break;
       }
     }
   }
 
-  float v00 = lockArray[t0][s0];
-  float v01 = lockArray[t0][s1];
-  float v10 = lockArray[t1][s0];
-  float v11 = lockArray[t1][s1];
+  // Bilinear weights of the four cells around the point (they add up to 1; at
+  // the top of an axis the same cell appears twice, which is still correct).
+  const uint8_t ct[4] = {t0, t0, t1, t1};
+  const uint8_t cs[4] = {s0, s1, s0, s1};
+  const float w[4] = {(1.0f - sRatio) * (1.0f - tRatio), sRatio * (1.0f - tRatio),
+                      (1.0f - sRatio) * tRatio, sRatio * tRatio};
 
-  float v0 = v00 + ((v01 - v00) * s_ratio);
-  float v1 = v10 + ((v11 - v10) * s_ratio);
-  float v = v0 + ((v1 - v0) * t_ratio);
-
-  v = constrain(v, 0, 100); // ensure lock target is between 0 and 100
-  return int(v);            // return lock target as an integer percentage (0-100)
-}
-
-// Inverse of steering_curve_from_taper for display: the lock stays 100% up to
-// start (the breakpoint before the first value below 100), reaches the floor (the
-// last value) at full (the first breakpoint holding the floor). Exact for curves
-// built by steering_curve_from_taper, best effort for hand-edited ones. Pure.
-void steering_taper_from_curve(const uint16_t *arr, const uint8_t *scale, uint8_t count,
-                               uint16_t &start_deg, uint16_t &full_deg, uint8_t &floor_pct)
-{
-  floor_pct = scale[count - 1];
-  start_deg = arr[count - 1];
-  for (uint8_t i = 1; i < count; i++)
+  float ptWeight = 0.0f;
+  float numWeight = 0.0f;
+  float numSum = 0.0f;
+  for (uint8_t i = 0; i < 4; i++)
   {
-    if (scale[i] < 100)
+    if (lockCellPt(ct[i], cs[i]))
     {
-      start_deg = arr[i - 1];
-      break;
+      ptWeight += w[i];
+    }
+    else
+    {
+      numWeight += w[i];
+      const uint8_t cell = lockArray[ct[i]][cs[i]];
+      numSum += w[i] * (float)((cell > 100) ? 100 : cell);
     }
   }
-  full_deg = arr[count - 1];
-  for (uint8_t i = 0; i < count; i++)
-  {
-    if (scale[i] == floor_pct && (i == 0 || scale[i - 1] > floor_pct))
-    {
-      full_deg = arr[i];
-      break;
-    }
-  }
+
+  float v = (numWeight > 0.0f) ? (numSum / numWeight) : 0.0f; // all four PT: no number to give
+  *lockOut = constrain(v, 0, 100);
+  *ptShareOut = ptWeight; // weights add up to 1, so this is already the share
 }
 
-// Piecewise-linear steering curve: lock multiplier (0-100) for a steering-wheel
-// angle magnitude (deg). Past the last breakpoint the last value holds. Pure.
-float steering_curve_percent(float angle, const uint16_t *arr, const uint8_t *scale, uint8_t count)
+static bool expertPtUpdate(bool expertInUse)
 {
-  if (count < 2)
-    return 100.0f;
-  angle = constrain(angle, 0, (float)arr[count - 1]);
-  if (angle >= arr[count - 1])
-    return constrain((float)scale[count - 1], 0, 100);
-
-  for (uint8_t i = 0; i < count - 1; i++)
+  float lock = 0.0f;
+  float share = 0.0f;
+  const bool anyPt = expertInUse && ((lockPTMask & LOCK_PT_ALL) != 0);
+  if (anyPt)
   {
-    if (angle <= arr[i + 1])
+    expertMapLookup(&lock, &share);
+  }
+
+  const uint32_t now = millis();
+  portENTER_CRITICAL(&expertPtMux);
+  if (!anyPt)
+  {
+    expertPt = false; // not Expert, or no PT cells: off straight away
+  }
+  else if ((now - expertPtChangedMs) >= EXPERT_PT_DWELL_MS)
+  {
+    const bool want = expertPt ? (share > EXPERT_PT_OFF_SHARE) : (share >= EXPERT_PT_ON_SHARE);
+    if (want != expertPt)
     {
-      const float denom = (float)arr[i + 1] - (float)arr[i];
-      const float ratio = (denom > 0) ? ((angle - arr[i]) / denom) : 0;
-      const float v0 = scale[i];
-      const float v1 = scale[i + 1];
-      return constrain(v0 + ((v1 - v0) * ratio), 0, 100);
+      expertPt = want;
+      expertPtChangedMs = now;
     }
   }
-  return 100.0f;
+  const bool result = expertPt;
+  portEXIT_CRITICAL(&expertPtMux);
+  return result;
 }
 
-// Build the 5-point curve for Edge's three-knob taper (start / full / floor):
-// 100% up to start_deg, a straight line down to floor_pct at full_deg, floor
-// beyond. Lets the Calibrate-tab keys steeringGainStartDeg / FullDeg / Floor and
-// the upstream breakpoint curve be one implementation. Pure.
-void steering_curve_from_taper(uint16_t start_deg, uint16_t full_deg, uint8_t floor_pct,
-                               uint16_t arr[steeringArrayCount], uint8_t scale[steeringArrayCount])
+bool expertPtActive()
 {
-  if (floor_pct > 100)
-    floor_pct = 100;
-  if (full_deg < start_deg)
-    full_deg = start_deg;
-  arr[0] = 0;
-  arr[1] = start_deg;
-  arr[2] = (uint16_t)(((uint32_t)start_deg + full_deg) / 2);
-  arr[3] = full_deg;
-  arr[4] = (full_deg < 360) ? 360 : (uint16_t)(full_deg + 1);
-  scale[0] = 100;
-  scale[1] = 100;
-  scale[2] = (uint8_t)((100 + floor_pct) / 2);
-  scale[3] = floor_pct;
-  scale[4] = floor_pct;
+  return expertPtUpdate(modeInUse() == MODE_EXPERT);
+}
+
+static float getExpertLockTarget()
+{
+  if (expertPtActive())
+  {
+    return 0; // PT area: the car's own strategy (normal mode) / no forced lock (standalone)
+  }
+  float lock = 0.0f;
+  float share = 0.0f;
+  expertMapLookup(&lock, &share);
+  return int(lock); // lock target as an integer percentage (0-100)
 }
 
 // Steering-angle third axis (FWD bias): returns a 0-100% multiplier for the
 // lock target based on |steering-wheel angle|. Max lock at low angle, reduced
 // lock as angle grows. Only gens with a steering source (2/4/50/52) use it;
 // unsupported gens or stale/absent steering data return 100 (no reduction).
-static float get_steering_lock_scale()
+// This is the curve on its own - getSteeringLockScale() below adds the
+// throttle override on top.
+static float getSteeringCurveScale()
 {
   const bool supported = (haldexGeneration == 2 || haldexGeneration == 4 ||
                           haldexGeneration == 50 || haldexGeneration == 52);
@@ -346,54 +423,102 @@ static float get_steering_lock_scale()
     return 100.0f;
   if (!steeringScaleEnabled)
     return 100.0f; // feature disabled -> full lock, no reduction
-  if (received_steering_ms == 0 || (millis() - received_steering_ms) > steeringStaleMs)
+  if (receivedSteeringMs == 0 || (millis() - receivedSteeringMs) > steeringStaleMs)
     return 100.0f; // no/stale steering -> full lock, bias off
 
-  return steering_curve_percent(fabsf(received_steering_angle), steeringArray, steeringLockScaleArray, steeringArrayCount);
+  return steeringCurvePercent(fabsf(receivedSteeringAngle), steeringArray, steeringLockScaleArray, steeringArrayCount);
 }
 
-// Scale a lock target by the steering-angle curve. Applied to lock-producing
-// modes only (not Stock passthrough or FWD).
-// Telemetry captured for the UI engagement-split display: last requested
-// (pre-scale) and applied (post-scale) lock, and whether scaling ran this cycle.
-static float s_steer_requested = 0.0f;
-static float s_steer_applied = 0.0f;
-static bool s_steer_applied_flag = false;
-
-static inline float apply_steering_scale(float lock)
+// The steering-angle multiplier actually used (0-100 %): the steering curve,
+// with the throttle override fading its reduction back out towards 100 %.
+// Example: curve says 50 % at 180 deg, throttle override 50 % -> 75 %.
+static float getSteeringLockScale()
 {
-  const float scaled = lock * get_steering_lock_scale() / 100.0f;
-  s_steer_requested = lock;
-  s_steer_applied = scaled;
-  s_steer_applied_flag = true;
+  float curveScale = getSteeringCurveScale();        // what the steering curve alone asks for
+  float throttleOverride = getSteeringThrottleOverride(); // how much of the reduction the throttle cancels
+  steerThrottleOverride = throttleOverride;          // keep for the live display
+
+  float reduction = 100.0f - curveScale;                              // how much lock the curve takes away
+  float finalScale = curveScale + (reduction * throttleOverride / 100.0f); // give back the throttle's share of it
+  return constrain(finalScale, 0, 100);
+}
+
+static float applySteeringScale(float lock)
+{
+  const float scaled = lock * getSteeringLockScale() / 100.0f;
+  steerRequested = lock;
+  steerApplied = scaled;
+  steerAppliedFlag = true;
   return scaled;
 }
 
 // Steering-scale telemetry accessors (used by the API live-status endpoint).
-bool steering_scale_is_active()
+bool steeringScaleIsActive()
 {
-  return s_steer_applied_flag && (s_steer_applied + 0.5f < s_steer_requested);
+  return steerAppliedFlag && (steerApplied + 0.5f < steerRequested);
 }
-uint8_t steering_scale_requested_pct()
+uint8_t steeringScaleRequestedPct()
 {
-  return (uint8_t)constrain((int)(s_steer_requested + 0.5f), 0, 100);
+  return (uint8_t)constrain((int)(steerRequested + 0.5f), 0, 100);
 }
-uint8_t steering_scale_result_pct()
+uint8_t steeringScaleResultPct()
 {
-  return (uint8_t)constrain((int)(s_steer_applied + 0.5f), 0, 100);
+  return (uint8_t)constrain((int)(steerApplied + 0.5f), 0, 100);
+}
+
+// How much of the steering reduction the throttle is cancelling right now (0-100 %).
+// 0 when no lock mode is running the steering scale this cycle.
+uint8_t steeringThrottleOverridePct()
+{
+  if (!steerAppliedFlag)
+  {
+    return 0; // steering scale not in use this cycle (Stock, FWD or lock gated off)
+  }
+  return (uint8_t)constrain((int)(steerThrottleOverride + 0.5f), 0, 100);
+}
+
+// The mode the car's drive mode select (MQB Charisma) is forcing, or -1 for none.
+// The drive profile is read from Charisma_07 / Charisma_01 in parseCANChs.
+int getDriveModeForcedValue()
+{
+  if (!driveModeForce)
+  {
+    return -1; // feature off
+  }
+  // Copy the time first, then read the clock: the CAN task can update lastDriveProfileMs at
+  // any moment, and reading it after millis() could make "now - then" wrap round to a huge number.
+  uint32_t lastReadMs = lastDriveProfileMs; // when the drive profile was last read
+  uint32_t nowMs = millis();                // time now
+  if (lastReadMs == 0 || (nowMs - lastReadMs) > DRIVE_MODE_TIMEOUT_MS)
+  {
+    return -1; // no drive profile read recently (not an MQB car, or the gateway has stopped sending)
+  }
+  if (receivedDriveProfile >= DRIVE_PROFILE_COUNT)
+  {
+    return -1; // a profile number we don't have a table entry for
+  }
+
+  uint8_t forcedMode = driveModeForceValue[receivedDriveProfile]; // the mode set for this profile in the table
+  if (forcedMode >= (uint8_t)openHaldexMode_t_MAX)
+  {
+    return -1; // N/A (or a bad saved value): leave the mode alone
+  }
+  return forcedMode;
 }
 
 // Which force-mode value applies right now: 0..5 (Stock/FWD/5050/6040/7525/Expert)
 // when an enabled trigger's flag is active, or -1 when no force mode applies.
 // Priority between simultaneous triggers is user-configurable via
 // forceModesPriority (0-5 covering all 6 orderings of TC/Hazards/External).
-// Exposed so the inline gateway (parseCAN_chs) can detect "effective mode is
+// The drive mode select comes after all three: it's a standing choice, while
+// the others are something the driver does on purpose right now.
+// Exposed so the inline gateway (parseCANChs) can detect "effective mode is
 // Stock" and pass frames through untouched instead of editing them.
-int get_forced_mode_value()
+int getForcedModeValue()
 {
   if (!(extBtnForceMode || tcForceMode || hazardForceMode))
   {
-    return -1;
+    return getDriveModeForcedValue(); // no button triggers turned on: only the drive mode can force
   }
 
   struct TriggerCheck
@@ -428,26 +553,26 @@ int get_forced_mode_value()
       return triggers[idx].value;
     }
   }
-  return -1;
+  return getDriveModeForcedValue(); // no button trigger active: the drive mode select comes last
 }
 
-float get_lock_target_adjustment()
+float getLockTargetAdjustment()
 {
-  s_steer_applied_flag = false; // reset; apply_steering_scale sets it when used this cycle
+  steerAppliedFlag = false; // reset; applySteeringScale sets it when used this cycle
 
   // The return value is a torque COMMAND: standalone packs it into the frames it
   // synthesizes, and the inline gateway packs it into edited chassis frames. It
-  // must never mirror received_haldex_engagement back - engagement 100
+  // must never mirror receivedHaldexEngagement back - engagement 100
   // commanding 100 closes a positive feedback loop that latches the clutch shut
   // until FWD or a power cycle. Stock as a command is zero forced lock; true
-  // stock PASSTHROUGH is the caller's job (parseCAN_chs skips frame edits
+  // stock PASSTHROUGH is the caller's job (parseCANChs skips frame edits
   // entirely when the effective mode is Stock).
   // const MODE_NAMES = ['Stock', 'FWD', '50:50', '60:40', '75:25', 'Expert'];
-  const int forced = get_forced_mode_value();
+  const int forced = getForcedModeValue();
   if (forced >= 0)
   {
     // Forced lock modes go through the same speed/throttle gate as the
-    // selected mode below, so lock_target (and the dashboard "Requested"
+    // selected mode below, so lockTarget (and the dashboard "Requested"
     // figure) never reads 100% below the under-speed cut-off.
     switch (forced)
     {
@@ -456,13 +581,13 @@ float get_lock_target_adjustment()
     case 1:
       return 0; // FWD
     case 2:
-      return lock_enabled() ? apply_steering_scale(100) : 0; // 50:50
+      return lockEnabled() ? applySteeringScale(100) : 0; // 50:50
     case 3:
-      return lock_enabled() ? apply_steering_scale(40) : 0; // 60:40
+      return lockEnabled() ? applySteeringScale(40) : 0; // 60:40
     case 4:
-      return lock_enabled() ? apply_steering_scale(30) : 0; // 75:25
+      return lockEnabled() ? applySteeringScale(30) : 0; // 75:25
     case 5:
-      return lock_enabled() ? apply_steering_scale(get_expert_lock_target()) : 0; // Expert
+      return lockEnabled() ? applySteeringScale(getExpertLockTarget()) : 0; // Expert
     default:
       return 0; // error - zero lock
     }
@@ -472,36 +597,36 @@ float get_lock_target_adjustment()
   switch (state.mode)
   {
   case MODE_STOCK:
-    return 0; // Stock -> no forced lock. Standalone has nothing to pass through, so Stock is an open clutch; inline Stock never reaches here (parseCAN_chs forwards frames untouched).
+    return 0; // Stock -> no forced lock. Standalone has nothing to pass through, so Stock is an open clutch; inline Stock never reaches here (parseCANChs forwards frames untouched).
 
   case MODE_FWD:
     return 0; // zero lock
 
   case MODE_5050:
-    if (lock_enabled())
+    if (lockEnabled())
     {
-      return apply_steering_scale(100); // 100% lock
+      return applySteeringScale(100); // 100% lock
     }
     return 0; // lock not enabled, zero lock
 
   case MODE_6040:
-    if (lock_enabled())
+    if (lockEnabled())
     {
-      return apply_steering_scale(40); // 40% lock
+      return applySteeringScale(40); // 40% lock
     }
     return 0; // lock not enabled, zero lock
 
   case MODE_7525:
-    if (lock_enabled())
+    if (lockEnabled())
     {
-      return apply_steering_scale(30); // 30% lock
+      return applySteeringScale(30); // 30% lock
     }
     return 0; // lock not enabled, zero lock
 
   case MODE_EXPERT:
-    if (lock_enabled())
+    if (lockEnabled())
     {
-      return apply_steering_scale(get_expert_lock_target());
+      return applySteeringScale(getExpertLockTarget());
     }
     return 0; // lock not enabled, zero lock
 
@@ -510,19 +635,218 @@ float get_lock_target_adjustment()
   }
 }
 
-uint8_t get_lock_target_adjusted_value(uint8_t value, bool invert)
+// ===== Direct-lock request units (V11.00.0) =====
+// The OEM code (documents/haldex-binaries/CONTROL_AND_DTC_SPEC.md) shows most
+// VAG units take a straight clutch-torque request in one byte - Bremse_4
+// (0x2A0) byte 0 on Gen1 / Gen2 / Gen4 / 0AY, ESP_14 (0x08A) bytes 6-7 on 0CQ.
+// Before V11 we scaled 0x7F by a correction factor, which lands BELOW 0x7F
+// ("invalid" - the unit ignores it and runs its own strategy) and at 100 %
+// sent 0x7F itself ("zero request" - clutch OPEN when full lock was asked for).
+
+// How much lock (0-100 %) to ask a direct-lock request unit for right now.
+// Learn: the sweep's correction factor IS the lock request position, so the learn
+// table measures the lock request directly. Otherwise lockTarget, corrected through
+// the learn table if one has been saved. 0 whenever the lock gate is closed
+// (speed / throttle settings, handbrake, ABS braking).
+uint8_t lockRequestPercent()
+{
+  if (haldexLearnActive)
+  {
+    return haldexLearnCF; // learn sweeps the lock request itself, 0..100
+  }
+
+  if (lockTarget <= 0)
+  {
+    return 0; // FWD / Stock / nothing asked for
+  }
+
+  if (!lockEnabled())
+  {
+    return 0; // a lock gate is holding lock off
+  }
+
+  // Full lock skips the learn table: 100 % sends each unit's own full-lock byte,
+  // as upstream does (and as Edge did before V11). The table's first-maximum
+  // clamp below only applies to partial requests.
+  if (lockTarget >= 100)
+  {
+    return 100;
+  }
+
+  if (haldexLearnTableValid)
+  {
+    return learnTableCorrectionFactor((uint8_t)lockTarget); // measured lock request -> engagement curve
+  }
+
+  return (uint8_t)lockTarget; // the lock request is linear, so no default fudge curve is needed
+}
+
+// Turn a lock % into the Bremse_4 byte 0 lock request value used by the PQ units
+// [KM Bremse_4.ABS_Vorgabewert_mitte_Kupplungs, byte 0]:
+//   0 %       -> 0x7F  valid "no torque" request, the clutch is commanded fully open
+//                [REA audit_gen4_0br #14/#21, audit_gen5_0ay #11: 0x7F -> mode 0, target 0]
+//   1 - 99 %  -> 0x80 + (percent x fullSteps / 100), so 0x81 .. 0xFC for 125 (linear torque request)
+//                [REA both: (b - 0x80) x 112, K1/K2 = 0xE000/0x200; 0BR 1/16 Nm = 7 Nm/step, INF]
+//   100 %     -> fullLockByte, each generation passes its own:
+//                Gen4 0xFE = "mode 4": last cycle's ramped capacity F1B00 (target 32000),
+//                always >= 0xFD's 14000 [REA audit_gen4_0br §8 / #43];
+//                0AY 0xFD = top request 14000, because 0xFE = HOLD there [REA audit_gen5_0ay #20/#23]
+// Never 0x00-0x7E or 0xFF: those are "invalid" and the unit ignores the byte.
+// The same builder runs in OEM and standalone mode (an ON block = our whole frame,
+// carFrameToHaldex), so the range is identical in both modes.
+uint8_t vagLockRequestByte(uint8_t fullSteps, uint8_t fullLockByte)
+{
+  uint8_t lockPercent = lockRequestPercent();
+
+  if (lockPercent == 0)
+  {
+    return 0x7F; // valid zero request: clutch open
+  }
+  if (lockPercent >= 100)
+  {
+    return fullLockByte; // top of the range for this unit
+  }
+
+  uint16_t step = ((uint16_t)lockPercent * fullSteps + 50) / 100; // 1..99 % -> 1..124 steps for 125 (rounded)
+  return (uint8_t)(0x80 + step);
+}
+
+// ===== Gen4 0BR lock request on the clutch's capacity (2026-11-27) =====
+// lockfix_readback_fullscale.md §6 (MODELLED from the 0BR code): Bremse_4 b0 0x80..0xFD asks for (b - 0x80) x 112 =
+// at most 14000 units; 0xFE asks for the whole present capacity F1B00 = min(32000, FUN_040386(5664, oil C)) =
+// 32000 up to 40 C, 25822 at 90 C, 22280 at 120 C. Nothing else (no other byte, frame or state - only the never-run
+// 0x6C8 test frame) can ask for torque between 14000 and the capacity. Before this, 1-99 % spread over 0..13888,
+// so "99 %" was only 43-54 % of what 100 % gave and "50 %" ~22-27 % of the clutch (lockpath_gen4_0br #2). Now
+// lock % = that fraction of the present capacity, as on the other units: exact up to 44 % (cold) / 54 % (90 C), the
+// top step 0xFD from there to 99 %, 0xFE at 100 %. The oil temperature is the unit's own 0x2C0 b4 - 60.
+static const int8_t GEN4_CAP_OIL_C[] = {40, 50, 60, 80, 90, 100, 120};
+static const uint16_t GEN4_CAP_UNITS[] = {32000, 30662, 29694, 27450, 25822, 24216, 22280}; // [REA ev_fullscale.txt C]
+
+uint16_t gen4CapacityUnits()
+{
+  const int16_t oilC = receivedHaldexTempC;
+  if (oilC == -128 || oilC <= GEN4_CAP_OIL_C[0])
+  {
+    return GEN4_CAP_UNITS[0]; // cold, or no temperature yet: the cold capacity
+  }
+  const uint8_t n = sizeof(GEN4_CAP_OIL_C) / sizeof(GEN4_CAP_OIL_C[0]);
+  for (uint8_t i = 1; i < n; i++)
+  {
+    if (oilC <= GEN4_CAP_OIL_C[i])
+    {
+      const int32_t x0 = GEN4_CAP_OIL_C[i - 1], x1 = GEN4_CAP_OIL_C[i];
+      const int32_t y0 = GEN4_CAP_UNITS[i - 1], y1 = GEN4_CAP_UNITS[i];
+      return (uint16_t)(y0 + (y1 - y0) * (oilC - x0) / (x1 - x0)); // straight line between the modelled points
+    }
+  }
+  return GEN4_CAP_UNITS[n - 1]; // >= 120 C
+}
+
+uint8_t gen4LockRequestByte()
+{
+  const uint8_t lockPercent = lockRequestPercent();
+  if (lockPercent == 0)
+  {
+    return 0x7F; // valid zero request: clutch open
+  }
+  if (lockPercent >= 100)
+  {
+    return GEN4_REQUEST_FULL_BYTE; // 0xFE = the whole present capacity
+  }
+  uint32_t steps = ((uint32_t)lockPercent * gen4CapacityUnits() + 5600) / 11200; // p % x capacity / 112 per step, rounded
+  if (steps < 1)
+  {
+    steps = 1;
+  }
+  if (steps > GEN4_REQUEST_FULL)
+  {
+    steps = GEN4_REQUEST_FULL; // 0xFD = 14000, the most a proportional request can ask for
+  }
+  return (uint8_t)(0x80 + steps);
+}
+
+// ===== Brake / handbrake / ABS for the Haldex (V11.00.0) =====
+// "Follow Brake" and "Follow Handbrake" (Output Options) decide whether the
+// Haldex gets to see the brake pedal and the handbrake. In OEM mode the car's
+// own frames already carry them (and our frame edits must not wipe them); in
+// standalone mode the frame builders put them in with these two functions.
+
+// True when Follow Brake is on and the brake pedal is pressed. Sources: the
+// brake input wire (brakeActive - IO.cpp sets it from the wire with "Invert
+// Brake Input" applied) or the car's CAN (brakeFromCAN).
+bool brakeForHaldex()
+{
+  if (!followBrake)
+  {
+    return false; // Follow Brake off: the Haldex is not told about the brake
+  }
+  if (brakeActive)
+  {
+    return true; // brake input wire
+  }
+  if (hasCANChassis && brakeFromCAN)
+  {
+    return true; // car's CAN (Motor_2 / ESP_05 ...)
+  }
+  return false;
+}
+
+// True when Follow Handbrake is on and the handbrake is pulled. Same two sources
+// as the brake: the handbrake input wire or the car's CAN (Kombi_1 / Kombi_01 ...).
+bool handbrakeForHaldex()
+{
+  if (!followHandbrake)
+  {
+    return false; // Follow Handbrake off
+  }
+  if (handbrakeActive)
+  {
+    return true; // handbrake input wire
+  }
+  if (hasCANChassis && handbrakeFromCAN)
+  {
+    return true; // car's CAN
+  }
+  return false;
+}
+
+// True when "Follow ABS" is on and the ABS module says it is braking. Every
+// Haldex opens its clutch for this on its own, but our lock request outranks
+// the unit's own ABS handling (OEM code, Gen4 0BR + 0AY: a valid Bremse_4 byte
+// puts the unit in "follow the request" state 3, above its own states 2 (brake
+// light + ABS braking) and 4 (handbrake latch); only its own states 5 / 6 (fault
+// reaction) outrank it, and the result is still capped by its limits - on the 0BR
+// by the Motor_1-rpm-gated F1AFE [REA lockpath_gen4_0br #9, audit_gen5_0ay #15];
+// on the 0CQ a present ESP_14 likewise makes it ignore ESP_21 ABS / Kombi_01 /
+// ESP_05 (lockpath_gen5_0cq F5), so our release is the ONLY one there),
+// so we do the release ourselves. Follow ABS is on by default; turning
+// it off lets our lock overrule the ABS (and standalone sends "not braking").
+bool absBrakingForHaldex()
+{
+  if (!followABS)
+  {
+    return false; // Follow ABS off: our lock overrules the ABS
+  }
+  if (hasCANChassis && absBrakingFromCAN)
+  {
+    return true;
+  }
+  return false;
+}
+
+uint8_t getLockTargetAdjustedValue(uint8_t value, bool invert)
 {
   // during learn, use the current learn correction factor
   if (haldexLearnActive)
   {
-    uint8_t corrected_value = (uint16_t)value * haldexLearnCF / 100;
-    return (invert ? (0xFE - corrected_value) : corrected_value);
+    uint8_t correctedValue = (uint16_t)value * haldexLearnCF / 100;
+    return (invert ? (0xFE - correctedValue) : correctedValue);
   }
 
   // handle 5050 mode
-  if (lock_target == 100)
+  if (lockTarget == 100)
   {
-    if (lock_enabled())
+    if (lockEnabled())
     {
       return (invert ? (0xFE - value) : value); // if lock enabled, return full value (or inverted), otherwise return 0 (or inverted)
     }
@@ -530,77 +854,73 @@ uint8_t get_lock_target_adjusted_value(uint8_t value, bool invert)
   }
 
   // handle FWD mode
-  if (lock_target == 0)
+  if (lockTarget == 0)
   {
     return (invert ? 0xFE : 0x00);
   }
 
-  uint8_t correction_factor = 0; // calculate correction factor based on learn table if valid, otherwise use a default formula to determine correction factor (which is not very accurate, but better than nothing)
+  uint8_t correctionFactor = 0; // calculate correction factor based on learn table if valid, otherwise use a default formula to determine correction factor (which is not very accurate, but better than nothing)
   if (haldexLearnTableValid)
   {
-    // smallest correction factor whose learned engagement meets lock_target;
-    // clamps to the CF of the highest learned engagement (argmax) when more lock
-    // is requested than was ever learned, instead of falling through to 0 or
-    // over-claiming the full frame.
-    correction_factor = lookup_learn_correction_factor(haldexLearnTable, (uint8_t)lock_target);
+    correctionFactor = learnTableCorrectionFactor((uint8_t)lockTarget);
   }
   else if (haldexGeneration == 41)
   {
     // Gen41 (Vauxhall/Opel/Buick FDCM) defaults — observed mapping CF→engagement is
     // steeper than the VAG Haldex curve.
     // Linear fit: engagement = 2.2 * CF - 24  →  CF = (target + 24) / 2.2
-    correction_factor = (uint8_t)constrain(((float)lock_target + 24.0f) / 2.2f, 0, 100);
+    correctionFactor = (uint8_t)constrain(((float)lockTarget + 24.0f) / 2.2f, 0, 100);
+  }
+  else if (isVolvoOrSaabGeneration(haldexGeneration) || haldexGeneration == GEN_FORD_KUGA ||
+           haldexGeneration == GEN_LANDROVER_GEN4) // V11.00.13: LR lock request = direct torque T, linear in % (defs.h LR_*)
+  {
+    // Volvo / SAAB (V10.00.0), Ford Kuga (V11.00.11 - lock % = ESP torque ceiling, linear in torque): no measured curve yet, so straight through -
+    // 100 % lock sends the strongest known lock value. Run Learn
+    // Haldex once a unit is on the bench to replace this with a real table.
+    correctionFactor = (uint8_t)constrain((float)lockTarget, 0, 100);
   }
   else
   {
-    // VAG Haldex default - linear fit: engagement = 2 * CF - 20, so CF = (target + 20) / 2
-    correction_factor = (uint8_t)constrain(((float)lock_target + 20.0f) / 2.0f, 0, 100);
+    // VAG Haldex default — linear fit: engagement = 2 * CF - 20  →  CF = (target + 20) / 2
+    correctionFactor = (uint8_t)constrain(((float)lockTarget + 20.0f) / 2.0f, 0, 100);
   }
 
-  uint8_t corrected_value = (uint16_t)value * correction_factor / 100;
-  if (lock_enabled())
+  uint8_t correctedValue = (uint16_t)value * correctionFactor / 100;
+  if (lockEnabled())
   {
-    return (invert ? (0xFE - corrected_value) : corrected_value); // if lock enabled, return corrected value (or inverted), otherwise return 0 (or inverted)
+    return (invert ? (0xFE - correctedValue) : correctedValue); // if lock enabled, return corrected value (or inverted), otherwise return 0 (or inverted)
   }
   return (invert ? 0xFE : 0x00); // if lock not enabled, return 0 (or inverted)
 }
 
-void fill_esp19_wheel_speeds(uint8_t data[8])
+void fillEsp19WheelSpeeds(uint8_t data[8])
 {
-  // Wheel speed MUST keep changing or the Haldex slowly disengages - a
-  // static value fades over time and eventually stops. This is the original,
-  // proven keep-alive dither (all 4 corners share the same small swing).
-  //
-  // A lock_target-proportional front/rear delta (simulating real slip, like
-  // the Gen42/Ford wheel-speed code does) was tried here and made things
-  // worse on real hardware - reported lock still faded from 100% and then
-  // collapsed to 0%, rather than holding. Likely reading to the Haldex as
-  // excessive/implausible sustained slip and triggering a separate
-  // protection cutoff. Reverted; do not reintroduce without confirming on
-  // the car first.
+  // 2026-11-27 (lockfix_gen5_0cq_speeds.md, Adam's bench: "changing wheel speeds affected the ramp rate"): with our
+  // exact ESP_14 request the 0CQ's target and Allrad_03 byte 2 have NO wheel-speed term. The speeds feed its 5-node
+  // clutch-temperature model (FUN_c16b7e): front axle minus rear axle speed is taken as clutch slip and multiplied by
+  // the torque it commands, and the rear shaft speed adds two smaller heat terms. A warm model lowers the capacity
+  // cap (byte 2 below 250), asks for more pressure per Nm and moves pre-fill / pump inputs - that was the "ramp".
+  // The old default scaled the speeds with the lock and ran the fronts 0xBA (1.4 km/h) faster than the rears, i.e.
+  // full slip at full torque: modelled byte 2 237 after 10 s, 199 after 60 s, 177 (71 %) after 5 min.
+  // The old notes "a static speed fades lock" (no reader compares one speed with the next - nothing in the code) and
+  // "a lock-proportional delta made lock fade and collapse" (= this heating) are explained by the same model. The
+  // slip monitor CFAE is driven by ESP_02 lateral acceleration, not by these speeds.
+  // Default now (wsBaseRaw == 0): all four wheels 0 km/h, equal, no dither -> no heat from ESP_19; modelled byte 2
+  // holds 250 at 100 % for 20 min. If a unit ever logs a wheel-speed fault with zeros, set WSBASE 0x85 (1 km/h, all
+  // equal) in the serial lab. In OEM mode the car's own ESP_19 passes (block 0 off by default since this change), so
+  // the unit's protection still sees real slip while driving.
   if (wsBaseRaw == 0)
   {
-    // Legacy behaviour: all four corners driven from the free-running counters.
-    const uint8_t hlLo = get_lock_target_adjusted_value(ESP_19_counter2, false);
-    const uint8_t hlHi = get_lock_target_adjusted_value(ESP_19_counter, false);
-    const uint8_t vlLo = get_lock_target_adjusted_value(ESP_19_counter2 + 0xBA, false);
-
-    data[0] = hlLo; // HL (rear left) low
-    data[1] = hlHi; // HL (rear left) high
-    data[2] = hlLo; // HR (rear right) low
-    data[3] = hlHi; // HR (rear right) high
-    data[4] = vlLo; // VL (front left) low
-    data[5] = hlHi; // VL (front left) high
-    data[6] = vlLo; // VR (front right) low
-    data[7] = hlHi; // VR (front right) high
+    for (uint8_t i = 0; i < 8; i++)
+    {
+      data[i] = 0x00; // [KM ESP_19.ESP_xx_Radgeschw_02, 0.0075 km/h] [REA lockfix_gen5_0cq_speeds §4: 0 km/h, no slip, no heat]
+    }
     if (wsLeftRightDeltaRaw != 0)
     {
-      // VAQ lever: split the front axle left vs right around the legacy value.
-      const int32_t base = (int32_t)((uint16_t)hlHi << 8 | vlLo);
-      int32_t vl = base + wsLeftRightDeltaRaw / 2;
-      int32_t vr = base - wsLeftRightDeltaRaw / 2;
-      if (vl < 0) vl = 0; if (vl > 0xFFFF) vl = 0xFFFF;
-      if (vr < 0) vr = 0; if (vr > 0xFFFF) vr = 0xFFFF;
+      // VAQ bench option: front axle split left vs right around 0 (no evidence it reaches the VAQ request - §6)
+      const int32_t half = wsLeftRightDeltaRaw / 2;
+      const uint16_t vl = (uint16_t)(half > 0 ? (half > 0xFFFF ? 0xFFFF : half) : 0);
+      const uint16_t vr = (uint16_t)(half < 0 ? (-half > 0xFFFF ? 0xFFFF : -half) : 0);
       data[4] = (uint8_t)(vl & 0xFF); data[5] = (uint8_t)(vl >> 8);
       data[6] = (uint8_t)(vr & 0xFF); data[7] = (uint8_t)(vr >> 8);
     }
@@ -616,7 +936,7 @@ void fill_esp19_wheel_speeds(uint8_t data[8])
     const int32_t dither = wsDitherRaw ? (phase ? (int32_t)wsDitherRaw : -(int32_t)wsDitherRaw) : 0;
     int32_t rear = (int32_t)wsBaseRaw + dither;
     int32_t front = rear + wsFrontDeltaRaw;
-    // VAQ lever: front left-vs-right split (a transverse lock reacts to VL vs VR).
+    // VAQ lock request: front left-vs-right split (a transverse lock reacts to VL vs VR).
     int32_t vl = front + wsLeftRightDeltaRaw / 2;
     int32_t vr = front - wsLeftRightDeltaRaw / 2;
     if (rear < 0) rear = 0;
@@ -626,14 +946,14 @@ void fill_esp19_wheel_speeds(uint8_t data[8])
     const uint16_t l16 = (uint16_t)(vl > 0xFFFF ? 0xFFFF : vl);
     const uint16_t r16 = (uint16_t)(vr > 0xFFFF ? 0xFFFF : vr);
 
-    data[0] = (uint8_t)(r & 0xFF);   // HL low
-    data[1] = (uint8_t)(r >> 8);     // HL high
-    data[2] = (uint8_t)(r & 0xFF);   // HR low
-    data[3] = (uint8_t)(r >> 8);     // HR high
-    data[4] = (uint8_t)(l16 & 0xFF); // VL low
-    data[5] = (uint8_t)(l16 >> 8);   // VL high
-    data[6] = (uint8_t)(r16 & 0xFF); // VR low
-    data[7] = (uint8_t)(r16 >> 8);   // VR high
+    data[0] = (uint8_t)(r & 0xFF);   // [KM ESP_HL_Radgeschw_02 low, 0.0075 km/h] [REA diag G15: sig118, read]
+    data[1] = (uint8_t)(r >> 8);     // [KM ESP_HL_Radgeschw_02 high]
+    data[2] = (uint8_t)(r & 0xFF);   // [KM ESP_HR_Radgeschw_02 low] [REA diag G15: sig119, read]
+    data[3] = (uint8_t)(r >> 8);     // [KM ESP_HR_Radgeschw_02 high]
+    data[4] = (uint8_t)(l16 & 0xFF); // [KM ESP_VL_Radgeschw_02 low] [REA diag G15: sig116, read]
+    data[5] = (uint8_t)(l16 >> 8);   // [KM ESP_VL_Radgeschw_02 high]
+    data[6] = (uint8_t)(r16 & 0xFF); // [KM ESP_VR_Radgeschw_02 low] [REA diag G15: sig117, read]
+    data[7] = (uint8_t)(r16 >> 8);   // [KM ESP_VR_Radgeschw_02 high]
   }
 
   if (!wsFreeze)
@@ -647,83 +967,32 @@ void fill_esp19_wheel_speeds(uint8_t data[8])
   }
 }
 
-uint16_t bpk_effective_ceiling_nm(uint16_t ceilingNm, bool dangerActive, uint16_t dangerNm)
-{
-  uint16_t c = ceilingNm;
-  if (dangerActive && dangerNm > c)
-    c = dangerNm;
-  // The 10-bit field with offset -509 encodes at most +514 Nm: clamp to the
-  // documented 509 Nm signal maximum so a raised value can never wrap 0x3FF.
-  return (c > 509) ? 509 : c;
-}
-
-void ll_compare_curves(const uint8_t *t, const uint8_t *ref, uint8_t &maxDev, int8_t &meanDelta)
-{
-  int worst = 0;
-  int32_t sum = 0;
-  for (uint8_t i = 0; i <= 100; i++)
-  {
-    const int d = (int)t[i] - (int)ref[i];
-    sum += d;
-    if (d > worst)
-      worst = d;
-    else if (-d > worst)
-      worst = -d;
-  }
-  int32_t m = sum / 101;
-  if (m > 127)
-    m = 127;
-  if (m < -127)
-    m = -127;
-  maxDev = (uint8_t)worst;
-  meanDelta = (int8_t)m;
-}
-
-void ll_compare_points(const uint8_t *a, const uint8_t *ref, uint8_t &maxDev, int8_t &meanDelta)
-{
-  int worst = 0, sum = 0;
-  for (uint8_t k = 0; k < LL_NPTS; k++)
-  {
-    const int d = (int)a[k] - (int)ref[k];
-    sum += d;
-    if (d > worst)
-      worst = d;
-    else if (-d > worst)
-      worst = -d;
-  }
-  maxDev = (uint8_t)worst;
-  meanDelta = (int8_t)(sum / LL_NPTS);
-}
-
-uint8_t ll_judge(bool smooth, uint8_t maxDev, int8_t meanDelta, uint8_t tol)
-{
-  if (smooth && maxDev <= tol)
-    return LLB_REMOVED; // no effect
-  if (!smooth || meanDelta <= 0)
-    return LLB_NEEDED;  // lower or lost smoothness without it
-  return LLB_HARMFUL;   // moved up without it - still an effect, kept on
-}
-
 bool dangerZoneActive()
 {
-  return dangerZoneEnabled && !haldexLearnActive && lock_target > 99.0f;
+  return dangerZoneEnabled && !haldexLearnActive && lockTarget > 99.0f;
 }
 
-void fill_motor11_bpk(uint8_t data[8], uint8_t counter)
+void fillMotor11Bpk(uint8_t data[8], uint8_t counter)
 {
   // DBC-correct bit packing for Motor_11 (0x0A7). Every field below is a
   // runtime tunable (see defs.h) so the serial lab can massage the wire
   // format live; the defaults are the values that were hardcoded here.
   // Signals are 10-bit with offset -509, i.e. raw = Nm + 509.
+  //
   // Danger Zone: the pump duty on the 0CQ follows the torque this frame
   // claims, not ESP_14 (bench 2026-09-20: 220 Nm -> 58 % / 9 A, 320 Nm ->
-  // 90 % / 11 A, 400 Nm -> 95 % / 11.5 A, relief valve pegged). At a full
-  // lock request, raise the ceiling to dangerZoneNm unless the user's own
-  // calibration is already higher.
-  const uint16_t ceilNm = bpk_effective_ceiling_nm(bpkCeilingNm, dangerZoneActive(), dangerZoneNm);
+  // 90 % / 11 A, 400 Nm -> 95 % / 11.5 A, relief valve pegged, reported
+  // engagement in the 80s). At a full lock request, raise the ceiling to
+  // dangerZoneNm unless the user's own calibration is already higher.
+  // V11.00.0 (OEM code, spec_gen5_0cq D1): the pump only followed Motor_11 in
+  // that test because full lock sent ESP_14 = 0xFE, which the 0CQ treats as "no
+  // ESP request" and falls back to its own Motor_11 strategy. With the V11 lock request
+  // (Min = Max = 0..250) the 0CQ follows ESP_14 and this torque is not used for
+  // the target - it only feeds the unit's clutch-load model.
+  const uint16_t ceilNm = bpkEffectiveCeilingNm(bpkCeilingNm, dangerZoneActive(), dangerZoneNm);
   const uint16_t floorNm = (bpkFloorNm < ceilNm) ? bpkFloorNm : 0;
 
-  uint16_t torqueNm = get_lock_target_adjusted_value(0xFE, false);
+  uint16_t torqueNm = getLockTargetAdjustedValue(0xFE, false);
   torqueNm = (uint16_t)(floorNm + ((uint32_t)torqueNm * (ceilNm - floorNm)) / 0xFE);
 
   static uint16_t prevIstNm = 0, prevSolfNm = 0;
@@ -756,14 +1025,14 @@ void fill_motor11_bpk(uint8_t data[8], uint8_t counter)
   const uint16_t rawTraeg = bpkTraegRaw & 0x3FF;
   const uint16_t rawSchub = bpkSchubRaw & 0x1FF;
 
-  data[0] = 0x00; // CRC placeholder - caller fills it
-  data[1] = (counter & 0x0F) | ((rawSollRoh & 0x000F) << 4);
-  data[2] = ((rawSollRoh >> 4) & 0x3F) | ((rawIst & 0x0003) << 6);
-  data[3] = (rawIst >> 2) & 0xFF;
-  data[4] = rawTraeg & 0xFF;
-  data[5] = ((rawTraeg >> 8) & 0x03) | ((rawSolf & 0x3F) << 2);
-  data[6] = ((rawSolf >> 6) & 0x0F) | ((rawSchub & 0x0F) << 4);
-  data[7] = ((rawSchub >> 4) & 0x1F) | bpkStatusFl;
+  data[0] = 0x00; // caller fills it [KM Motor_11.Motor_11_CRC] [REA audit_gen5_0cq A14/S6: b0 never read, no CRC check]
+  data[1] = (counter & 0x0F) | ((rawSollRoh & 0x000F) << 4); // [KM Motor_11_BZ b1[0-3], MO_Mom_Soll_Roh low b1[4-7] (raw-509 Nm)] [REA audit A14: BZ not read; Soll_Roh sig152 bits 12-21 -> 0xCEE6]
+  data[2] = ((rawSollRoh >> 4) & 0x3F) | ((rawIst & 0x0003) << 6); // [KM MO_Mom_Soll_Roh high b2[0-5], MO_Mom_Ist_Summe low b2[6-7]] [REA audit A14 (VAQ: positions hold, audit §4)]
+  data[3] = (rawIst >> 2) & 0xFF; // [KM MO_Mom_Ist_Summe high (raw-509 Nm)] [REA audit A14/A20: Ist sig153 bits 22-31, x4 x MO_Faktor -> 0xCEE4, raw >= 0x3FB invalid; strategy only, not the exact target]
+  data[4] = rawTraeg & 0xFF; // [KM MO_Mom_Traegheit_Summe low] [REA audit A21: not read]
+  data[5] = ((rawTraeg >> 8) & 0x03) | ((rawSolf & 0x3F) << 2); // [KM MO_Mom_Traegheit_Summe high b5[0-1], MO_Mom_Soll_gefiltert low b5[2-7]] [REA audit A21: not read (Solf is never seen by the 0CQ)]
+  data[6] = ((rawSolf >> 6) & 0x0F) | ((rawSchub & 0x0F) << 4); // [KM MO_Mom_Soll_gefiltert high b6[0-3], MO_Mom_Schub low b6[4-7]] [REA audit A27: Schub getter never used; VAQ reads one b6-b7 bit (FUN_c25856)]
+  data[7] = ((rawSchub >> 4) & 0x1F) | bpkStatusFl; // [KM MO_Mom_Schub high b7[0-4], MO_Status_Normalbetrieb_01 b7.5, MO_erste_Ungenauschwelle b7.6, MO_QBit_Motormomente b7.7] [REA audit A27: only b7.5 (bit 61), monitor-enable only]
 
   for (uint8_t i = 0; i < 8; i++)
     bpkLastFrame[i] = data[i];
@@ -778,101 +1047,77 @@ void bpkLogSample(uint16_t torqueNm, uint16_t istNm, uint16_t solfNm)
   bpkLastSolfNm = solfNm;
 }
 
-// The v9 %/s lock-release setting (web lockReleaseRatePerSec and the BLE
-// Settings characteristic, 5..500 %/s) mapped onto the one ramp mechanism, which
-// stores milliseconds for a full 0..100 travel. 100000 / rate: 500 %/s = 200 ms,
-// 5 %/s = 20000 ms. Out-of-range rates are clamped, never rejected.
-uint16_t lock_ramp_ms_from_pct_rate(uint16_t rate_per_sec)
+// Gen5 0CQ (V11.00.0): the ESP_14 lock request value for bytes 6 and 7
+// (BR_Vorg_Allrad_Min / BR_Vorg_Allrad_Max). OEM code (spec_gen5_0cq §2.2):
+// sending Min = Max = V puts the 0CQ in its "exact" mode and the clutch target
+// becomes V x 128, which is the same 0-250 scale (0.4 % per step) the unit
+// reports back in Allrad_03 byte 2. 0 = clutch open, 250 (0xFA) = 100 %.
+// [KM ESP_14.BR_Vorg_Allrad_Min/Max 0.4 %] [REA audit_gen5_0cq A17/A18/A25/S13]
+// Above 250 nothing is a usable request: 251 and 253-255 (with b6 = b7) make the
+// 0CQ ignore ESP_14 and run its own Motor_11 strategy, which is why the old
+// 0..0xFE scale lost control at full lock (spec D1); 252 (0xFC) in Max OPENS the
+// clutch - it is NOT "hold" (audit S13). So this never returns more than 250.
+// "Exact" is V x 128 limited by the unit's falling-ramp and run-time capacity
+// cap (audit A25). Linear in lockRequestPercent() - unlike the VAQ path, ESP_19
+// speeds and BPK torque, which use getLockTargetAdjustedValue().
+uint8_t gen5Esp14LockRequestByte()
 {
-  if (rate_per_sec < 5) rate_per_sec = 5;
-  if (rate_per_sec > 500) rate_per_sec = 500;
-  return (uint16_t)((100000UL + rate_per_sec / 2) / rate_per_sec);
+  uint16_t lockRequestValue = (uint16_t)lockRequestPercent() * GEN50_REQUEST_FULL; // 0..25000
+  lockRequestValue = (lockRequestValue + 50) / 100;                        // 0..250, rounded to the nearest step
+  if (lockRequestValue > GEN50_REQUEST_FULL)
+  {
+    lockRequestValue = GEN50_REQUEST_FULL; // top of the valid range (0xFA)
+  }
+  return (uint8_t)lockRequestValue;
 }
 
-// Inverse for reporting. 0 ms (instant) reads as the 500 %/s ceiling.
-uint16_t lock_pct_rate_from_ramp_ms(uint16_t ramp_ms)
+// Why a Learn can't command lock right now (nullptr = it can). 2026-11-27: Learn must work in any mode (Stock / FWD /
+// 50:50 ...) and with ignition only - ownFramesActive() lets the frames run, the required blocks
+// (frameEditKeepRequired) keep the lock path ours, and the OEM builders that pass the car's rpm substitute a running
+// rpm while Learn runs (Kuga, Land Rover). The generations whose OEM mode edits nothing can only learn in standalone.
+const char *learnNotPossibleReason()
 {
-  if (ramp_ms == 0) return 500;
-  uint32_t r = (100000UL + ramp_ms / 2) / ramp_ms;
-  if (r < 5) r = 5;
-  if (r > 500) r = 500;
-  return (uint16_t)r;
-}
-
-// Slew one step of the lock-target rate limiter. Ramp times are milliseconds for
-// a full 0<->100 travel: rising transitions take engage_ms, falling transitions
-// take release_ms. 0 ms = instant in that direction - rising 0 is the historical
-// instant lock-up; falling 0 is an instant release (the old %/s scheme floored
-// release at a nonzero rate because rate 0 meant "never releases", a stuck-locked
-// footgun; in ms, 0 cleanly means "release immediately"). A ramp of N ms moves
-// 100000 * dt_s / N percent per step.
-float lock_rate_limit_step(float current, float target, uint16_t engage_ms, uint16_t release_ms, float dt_s)
-{
-  if (target > current)
+  if (isStandalone)
   {
-    if (engage_ms == 0)
-    {
-      return target; // instant lock-up
-    }
-    const float max_rise = 100000.0f * dt_s / (float)engage_ms;
-    return (target < current + max_rise) ? target : current + max_rise;
+    return nullptr;
   }
-
-  if (target < current)
+  if (disableController)
   {
-    if (release_ms == 0)
-    {
-      return target; // instant release
-    }
-    const float max_drop = 100000.0f * dt_s / (float)release_ms;
-    return (target > current - max_drop) ? target : current - max_drop;
+    return "The controller is disabled - enable it first";
   }
-
-  return target;
-}
-
-// Convert a persisted lock-ramp rate (%/s) to the new full-travel time in ms.
-// Used once when migrating a device that stored the pre-ms unit: rate <= 0 is
-// instant (0 ms), otherwise ms = round(100000 / rate) clamped to the 1000 ms
-// slider ceiling so a very slow legacy rate lands on the 1 s maximum.
-uint16_t lock_ramp_ms_from_rate(float rate_per_sec)
-{
-  if (rate_per_sec <= 0.0f)
+  if (haldexGeneration == GEN_VOLVO_P2_GEN2 || haldexGeneration == GEN_VOLVO_P2_GEN3 ||
+      haldexGeneration == GEN_VOLVO_SPC_GEN5)
   {
-    return 0; // instant
+    return "This generation is standalone only - OEM mode passes the car's frames untouched";
   }
-  const float ms = 100000.0f / rate_per_sec;
-  if (ms >= 1000.0f)
+  const int gi = frameEditGenIdx(haldexGeneration);
+  if (gi >= 0 && (frameEditMask[gi] & frameEditLockDriven[gi]) == 0)
   {
-    return 1000; // clamp a slow legacy rate to the 1 s ceiling
+    return "OEM mode edits none of this generation's lock frames (Frame Edits) - use Standalone";
   }
-  return (uint16_t)(ms + 0.5f); // round to nearest ms
-}
-
-// Learn interlock: the sweep commands up to full lock, which is only safe with
-// the car stationary. Pure so the 5 km/h limit is pinned by a host test.
-bool learn_speed_ok(uint16_t speed_kmh)
-{
-  return speed_kmh <= learnMaxSpeed;
+  return nullptr;
 }
 
 void startHaldexLearn()
 {
-  if (!learn_speed_ok(received_vehicle_speed))
+  // Speed interlock (Edge): the sweep commands up to full lock, so it is only
+  // started with the car stationary. 103 = refused / aborted, car moving.
+  if (!learnSpeedOk(receivedVehicleSpeed))
   {
-    haldexLearnStep = 103; // refused: car is moving (same code a mid-sweep abort reports)
+    haldexLearnStep = 103;
     return;
   }
 
-  // Guard + reserve in one critical section so two concurrent callers can never
-  // both pass the already-running check. runLearnSweep() snapshots and wipes
-  // the table itself, under the same mutex.
+  // Check and reserve in one critical section so two callers can never both
+  // pass the already-running test.
   xSemaphoreTake(stateMutex, portMAX_DELAY);
   if (haldexLearnActive || longLearnActive)
   {
     xSemaphoreGive(stateMutex);
     return; // already running (Long Learn drives its own sweeps)
   }
+
+  // The table is cleared by runLearnSweep (which keeps a copy to put back on cancel)
   haldexLearnCancel = false;
   haldexLearnStep = 0;
   haldexLearnCF = 0;
@@ -881,44 +1126,59 @@ void startHaldexLearn()
 
   if (xTaskCreate(haldexLearnTask, "haldexLearn", 4096, nullptr, 1, nullptr) != pdPASS)
   {
-    // Task never started, so nothing would ever clear the active flag.
+    // No task means nothing would ever clear the active flag.
     haldexLearnActive = false;
     DEBUG("startHaldexLearn: xTaskCreate failed - learn not started");
   }
+}
+
+// V11.00.14 (2026-11-27): a learn table belongs to the unit it was learned on. A generation
+// change used to keep it, so the new generation ran every lock request through
+// the old unit's curve (e.g. a table from a Kuga / Volvo bench capped a Gen1 at
+// a few % in every mode, standalone too). writeEEP saves the cleared state.
+void learnTableForget()
+{
+  // Guarded entry point: the frame builders read the table and its flag under
+  // stateMutex, so the wipe takes it. Callers must not hold it (the generation
+  // change in settingsIncoming and ESP-NOW call this outside any hold).
+  StateLock lk;
+  haldexLearnTableValid = false;
+  memset(haldexLearnTable, 0, sizeof(haldexLearnTable));
+  haldexLearnStep = 0;
 }
 
 bool runLearnSweep(uint32_t preHoldMs)
 {
   // Bench-measured (Gen5 0CQ): engagement needs several hundred ms to settle
   // after a step, and a single instantaneous sample lands mid-transient - which
-  // is what made learned mid-points wander. Settle first, then AVERAGE over a
-  // short observation window, so each entry is the value actually held rather
-  // than whatever the reading was passing through. Held steady, this hardware
-  // tracks the request 1:1 with no jitter at all, so a clean sweep should come
-  // out close to an identity table.
-  // The window is reduced with learn_reduce_samples (lower median, then held
-  // monotonic against the previous CF): near lock-up the Haldex ECU's own duty
-  // loop briefly overshoots to a clean 100 for one frame, and a plain average
-  // would write that spike into the table.
-  const uint32_t settleMs = 400;
+  // is what made learned mid-points wander. Settle first, then read a short
+  // observation window, so each entry is the value actually held rather than
+  // whatever the reading was passing through.
+  // Edge: the window is reduced with learnReduceSamples (lower median, then held
+  // monotonic against the previous CF). Near lock-up the Haldex's own duty loop
+  // overshoots to a clean 100 for one frame, and a plain average would write
+  // that spike into the table.
+  uint32_t settleMs = 400;
+  if (haldexGeneration == GEN_VOLVO_P1)
+  {
+    // Volvo P1 (V11.00.1): engagement trails the torque we send by 100-400 ms
+    // in the logs, so give each step longer before reading it
+    settleMs = VOLVO_P1_LEARN_SETTLE_MS;
+  }
   const uint32_t sampleMs = 25;
-  const uint8_t sampleCount = 8; // 8 * 25 ms = 200 ms observation window
+  const uint8_t sampleCount = 8; // 8 x 25 ms = 200 ms observation window
   uint8_t prevRecorded = 0;
   bool speedAborted = false;
 
-  // The ESP_14 launch floor pins BR_Vorg_*_Min to Max, leaving the Haldex no
-  // room to modulate - it drives the pump to full duty and corrupts the top of
-  // the sweep. Always learn with it at 0 and restore afterwards. NOTE: the
-  // Motor_11 packing (fixHunting) is deliberately NOT forced here: which
-  // packing a unit needs is a per-unit trait (554K needs BPK, this 0CQ does
-  // not), and the table must describe how the car will actually be driven.
-  const uint8_t floorBeforeLearn = esp14MinFloorPct;
-  esp14MinFloorPct = 0;
+  // NOTE: the Motor_11 packing (fixHunting) is deliberately NOT forced here:
+  // which packing a unit needs is a per-unit trait (554K needs BPK, this 0CQ
+  // does not), and the table must describe how the car will actually be driven.
 
-  // Snapshot the current calibration, then wipe and invalidate it in one
-  // critical section so the hot path never sees a valid flag over a half-wiped
-  // table. A cancelled or speed-aborted sweep restores the snapshot (see
-  // learn_finalize) instead of leaving the user with no table at all.
+  // V11.00.8: keep the table we had, to put back if this sweep is cancelled - a
+  // half-built table marked valid used to cap the car at part lock (the
+  // unfinished entries stay 0). Edge: the copy, the wipe and the valid flag
+  // change in one stateMutex hold, so the frame builders never see a valid flag
+  // over a half-wiped table. A speed abort restores the copy too.
   xSemaphoreTake(stateMutex, portMAX_DELAY);
   memcpy(haldexLearnTableBackup, haldexLearnTable, sizeof(haldexLearnTableBackup));
   haldexLearnTableBackupValid = haldexLearnTableValid;
@@ -938,7 +1198,8 @@ bool runLearnSweep(uint32_t preHoldMs)
     for (uint32_t held = 0; held < preHoldMs && !haldexLearnCancel; held += 100)
     {
       vTaskDelay(100 / portTICK_PERIOD_MS);
-      if (received_haldex_engagement <= 2)
+      longLearnStopIfMoving();
+      if (receivedHaldexEngagement <= 2)
       {
         if (++releasedTicks >= 5)
           break;
@@ -957,16 +1218,12 @@ bool runLearnSweep(uint32_t preHoldMs)
       break;
     }
 
-    // Live speed interlock: abort without publishing the partial table if the
-    // car moves off mid-sweep. Step 103 tells the UI why.
-    if (!learn_speed_ok(received_vehicle_speed))
+    // Live speed interlock (Edge): abort without keeping the partial table if
+    // the car moves off mid-sweep. Step 103 tells the UI why.
+    if (!learnSpeedOk(receivedVehicleSpeed))
     {
       speedAborted = true;
-      if (longLearnActive)
-      {
-        longLearnSpeedAborted = true; // Long Learn restores everything and reports failure
-        longLearnCancel = true;
-      }
+      longLearnStopIfMoving(); // Long Learn: flags the run as moved and cancels it
       break;
     }
 
@@ -974,36 +1231,41 @@ bool runLearnSweep(uint32_t preHoldMs)
     haldexLearnCF = (uint8_t)cf;
 
     vTaskDelay(settleMs / portTICK_PERIOD_MS);
+    longLearnStopIfMoving();
+    if (haldexLearnCancel)
+    {
+      break; // cancelled (or the car moved) during the settle
+    }
 
     uint8_t samples[sampleCount];
     for (uint8_t i = 0; i < sampleCount; i++)
     {
       vTaskDelay(sampleMs / portTICK_PERIOD_MS);
-      samples[i] = received_haldex_engagement;
+      samples[i] = receivedHaldexEngagement;
     }
 
-    // Engagement can never physically fall as the request climbs, so the
-    // reducer holds the table monotonic against the previous CF as well.
-    prevRecorded = learn_reduce_samples(samples, sampleCount, prevRecorded);
+    // Engagement must rise (or plateau) as the requested lock climbs - it can
+    // never physically fall, so the reducer holds the table monotonic against
+    // the previous CF as well.
+    prevRecorded = learnReduceSamples(samples, sampleCount, prevRecorded);
     haldexLearnTable[cf] = prevRecorded;
   }
 
-  // Publish the outcome (restore on cancel/speed-abort, validate on complete)
-  // together with the valid flag under the lock. The decision lives in
-  // learn_finalize, a pure seam pinned by test_learn.
+  // Publish the outcome (restore on cancel / speed abort, validate on complete)
+  // together with the valid flag under the lock. The decision is learnFinalize,
+  // a pure seam pinned by test_learn.
   bool tableValid = false;
   xSemaphoreTake(stateMutex, portMAX_DELAY);
-  haldexLearnStep = learn_finalize(haldexLearnTable, &tableValid,
-                                   haldexLearnTableBackup, haldexLearnTableBackupValid,
-                                   haldexLearnCancel, speedAborted, haldexLearnStep);
+  haldexLearnStep = learnFinalize(haldexLearnTable, &tableValid,
+                                  haldexLearnTableBackup, haldexLearnTableBackupValid,
+                                  haldexLearnCancel, speedAborted, haldexLearnStep);
   haldexLearnTableValid = tableValid;
   xSemaphoreGive(stateMutex);
 
   const bool anyNonZero = (haldexLearnStep == 101);
-  const bool ok = !haldexLearnCancel && anyNonZero;
+  const bool ok = !haldexLearnCancel && !speedAborted && anyNonZero;
   haldexLearnActive = false;
   haldexLearnCF = 0;
-  esp14MinFloorPct = floorBeforeLearn; // restore whatever the user had set
   return ok;
 }
 
@@ -1047,24 +1309,39 @@ void scoreLearnTable(const uint8_t *table, LearnScore &out)
   out.score = (uint8_t)constrain(s, 0, 100);
 }
 
-bool startLongLearn(bool testAll)
+bool startLongLearn(bool testAll, const char **why)
 {
+  const char *reason = nullptr;
+  const int gi = frameEditGenIdx(haldexGeneration);
   if (longLearnActive || haldexLearnActive)
-    return false;
-  if (!learn_speed_ok(received_vehicle_speed))
   {
-    haldexLearnStep = 103; // refused: car is moving
+    reason = "A learn is already running";
+  }
+  else if (gi < 0)
+  {
+    reason = "Frame editing is not available for this generation"; // gen41/42 etc. have no blocks
+  }
+  else if (hasCANChassis && receivedVehicleSpeed > 0)
+  {
+    reason = "Stop the car first - during Long Learn the Haldex doesn't see the car's brakes / ABS";
+  }
+  else if (!learnSpeedOk(receivedVehicleSpeed))
+  {
+    // Edge interlock: also refused on a stale speed with the chassis bus gone quiet
+    reason = "Stop the car first - during Long Learn the Haldex doesn't see the car's brakes / ABS";
+  }
+  if (reason)
+  {
+    if (why)
+      *why = reason;
     return false;
   }
-  const int gi = frameEditGenIdx(haldexGeneration);
-  if (gi < 0)
-    return false; // gen41/42 etc. have no gated blocks to bisect
 
   longLearnGenIdx = (uint8_t)gi;
   longLearnGeneration = haldexGeneration;
   longLearnTestAll = testAll;
+  longLearnWasStandalone = isStandalone;
   longLearnCancel = false;
-  longLearnSpeedAborted = false;
   longLearnPhase = LL_SWEEP;
   longLearnSweepIdx = 0;
   longLearnSweepTotal = 0;
@@ -1072,11 +1349,22 @@ bool startLongLearn(bool testAll)
   longLearnCurrentBit = -1;
   longLearnBaselineValid = false;
   longLearnFinalValid = false;
+  longLearnFixHuntingSet = false;
+  longLearnBpkStart = bpkCeilingNm;
   longLearnBpkAdjusted = false;
+  longLearnMoved = false;
   longLearnFailReason = LLF_NONE;
-  longLearnNoise = 0;
-  longLearnTol = LL_TOLERANCE;
+  memset(longLearnRefPts, 0, sizeof(longLearnRefPts));
   longLearnInteraction = false;
+  memset(longLearnCarSent, 0, sizeof(longLearnCarSent));
+  memset(longLearnCarDlc, 0, sizeof(longLearnCarDlc));
+  memset(longLearnCarBytes, 0, sizeof(longLearnCarBytes));
+  memset(longLearnOurBytes, 0, sizeof(longLearnOurBytes));
+  memset(longLearnTestState, 0, sizeof(longLearnTestState));
+  longLearnUnlistedResult = LLU_NOT_RUN;
+  longLearnUnlistedSeen = 0;
+  longLearnUnlistedOverflowSeen = false;
+  longLearnUnlistedHitCount = 0;
   longLearnStartMs = millis();
   longLearnEndMs = 0;
   memset(longLearnBlockResult, 0, sizeof(longLearnBlockResult));
@@ -1084,1183 +1372,496 @@ bool startLongLearn(bool testAll)
 
   if (xTaskCreate(longLearnTask, "longLearn", 6144, nullptr, 1, nullptr) != pdPASS)
   {
-    // No task means nothing would ever clear the flag, locking out every
-    // later learn until a reboot.
+    // No task means nothing would ever clear the flag, locking out every later
+    // learn until a reboot.
     longLearnActive = false;
     longLearnPhase = LL_FAILED;
     longLearnEndMs = millis();
+    if (why)
+      *why = "Could not start the Long Learn task";
     return false;
   }
   return true;
 }
 
-void getLockData(twai_message_t &rx_message_chs)
+// Long Learn feeds the Haldex our frames only (no real brakes / ABS), so it
+// must never run with the car moving. Called from every wait in the run.
+// Edge: the same learnMaxSpeed limit as Learn, and no hasCANChassis condition,
+// so a speed left over from a bus that went quiet still stops the run.
+void longLearnStopIfMoving()
 {
-  // Hold stateMutex across the whole read + compute + frame edit so the Haldex
-  // never sees a half-rewritten expert table, learn table or mode. The guard
-  // releases on every return path below. No blocking calls inside, so the hold
-  // is bounded; nothing called from here takes the mutex again.
+  if (longLearnActive && (receivedVehicleSpeed > LL_MOVING_KMH || !learnSpeedOk(receivedVehicleSpeed)))
+  {
+    longLearnMoved = true;
+    longLearnCancel = true;
+    haldexLearnCancel = true; // stops a sweep in progress
+  }
+}
+
+// ===== Gen2 (7H0907554 / 1K0907554B) demand bytes (V11.00.0) =====
+
+// Value for one Gen2 "demand" byte (Motor_1 b1 / b5, Bremse_3 front-wheel low bytes).
+//   Lock request on the bus: fullValue whenever any lock is wanted, 0 when none is
+//                     (0x7F on the lock request opens the clutch anyway).
+//   No lock request:         the pre-V11 behaviour - fullValue scaled by the lock target -
+//                     so an old saved mask without Bremse_4 never jumps to full lock.
+uint8_t gen2DemandValue(uint8_t fullValue)
+{
+  if (gen2LockRequestOnBus())
+  {
+    if (lockRequestPercent() > 0)
+    {
+      return fullValue; // ask for everything, the Bremse_4 ceiling sets the level
+    }
+    return 0x00; // no lock wanted
+  }
+  return getLockTargetAdjustedValue(fullValue, false); // no lock request: demand follows the lock target (pre-V11)
+}
+
+// Gen2: Bremse_4 byte 0 for the lock asked for right now (V11.00.13, audit_gen2_7h0).
+// OEM code: ceiling = (b0 - 0x80) x 28 request units; above a 38.8 bar target the unit drives its
+// valve straight to maximum - from b0 = 0xD6 on a 7H0 and from 0xEA on a 1K0 (final-request scale
+// 0x440 vs 0x540). We don't identify the controller, so 1-99 % is spread over 0x81..0xE9 (exact on a
+// 1K0; a 7H0 is already at full lock from ~82 %). 0x7F = 0 % (valid zero = clutch open), 0xFD = 100 %.
+// The engagement read-back (0x2C0 byte 1, can.cpp) uses the same 0x80..0xEA = 0..100 % range.
+// [KM Bremse_4.ABS_Vorgabewert_mitte_Kupplungs (3,-381) Nm/min - DBC scale not what the unit does]
+// [REA audit_gen2_7h0 #48/#49/#50/#51/#55: 0x7F -> 0 at once; 0x80 = ramp to open (-40/cycle);
+//  0x81..0xFD -> (b0-0x80) x 28; 0xFE/0xFF/<0x7F -> default 8000 = no limit]
+uint8_t gen2LockRequestByte()
+{
+  const uint8_t lockPercent = lockRequestPercent();
+  if (lockPercent == 0)
+  {
+    return 0x7F; // valid zero request: clutch open
+  }
+  if (lockPercent >= 100)
+  {
+    return GEN2_REQUEST_FULL_BYTE; // top request: full valve on both 7H0 and 1K0
+  }
+  // 2026-11-27: per unit - the 7H0 is at full valve from 0xD6 (85 steps), the 1K0 above 105 steps. The unit is told
+  // apart by its 0x2C0 length (7H0 DLC 8, 1K0 DLC 4 - also measured on a 1K0 554A log); 1K0 scale until one arrives.
+  const uint16_t fullSteps = (gen2UnitType == 1) ? GEN2_REQUEST_FULL_7H0 : GEN2_REQUEST_FULL;
+  const uint16_t step = ((uint16_t)lockPercent * fullSteps + 50) / 100; // 1 % -> 1 .. 99 % -> 84 (7H0) / 104 (1K0)
+  return (uint8_t)(0x80 + step); // 0x81 .. 0xD4 (7H0) / 0xE8 (1K0)
+}
+
+// ===== Gen1 (02D900554B) lock request (V11.00.0) =====
+
+// Gen1: Bremse_4 byte 0 for the lock asked for right now. The general
+// vagLockRequestByte() spreads 1-99 % over 0x81..0xFC, but on the 02D everything
+// from 0xCA up is already full lock, so 60-99 % would all come out as 100 %.
+// This uses the 02D's own scale instead: 1-99 % -> 0x81..0xC9.
+uint8_t gen1LockRequestByte()
+{
+  uint8_t lockPercent = lockRequestPercent(); // learn sweep / learn table / lock gates already applied
+
+  if (lockPercent == 0)
+  {
+    return 0x7F; // ceiling 0: clutch open
+  }
+  if (lockPercent >= 100)
+  {
+    return GEN1_REQUEST_FULL_BYTE; // no ceiling: the unit's own maximum
+  }
+
+  uint32_t wantedCeiling = (uint32_t)lockPercent * GEN1_REQUEST_FULL / 100;           // ceiling in the unit's own units
+  uint32_t ceilingSteps = (wantedCeiling + (GEN1_REQUEST_STEP / 2)) / GEN1_REQUEST_STEP; // rounded to whole byte steps
+  if (ceilingSteps < 1)
+  {
+    ceilingSteps = 1; // 1 % must still be a (small) request, not "open"
+  }
+  return (uint8_t)(0x80 + ceilingSteps); // 50 % -> 0xA5, 99 % -> 0xC9 (matches the OEM table)
+}
+
+// Gen1: is Bremse_4 byte 0 carrying our lock request right now? Whenever its
+// frame-edit block is on: we send the whole 0x2A0 ourselves in both modes
+// (V11.00.7 - before, normal mode could only edit a 0x2A0 the car sent, and
+// many Gen1 cars don't send one). Block off: Motor_1 is the lock request (old method).
+bool gen1CeilingRequestActive()
+{
+  return frameEditEnabled(FE_GEN_1, GEN1_BREMSE4_BLOCK_BIT);
+}
+
+// Gen1: value for a "demand" byte (Motor_1 torque / pedal, the Bremse_3 slip).
+// With the Bremse_4 ceiling as the lock request, the demand is held at maximum and the
+// ceiling does the partial lock (OEM code: spec_gen1_02d §2.3); 0 % drops the
+// demand too. Without it (old method), the demand byte itself is scaled.
+// [KM Motor_1.inneres_Motor_Moment / Fahrpedalwert_oder_Drosselklapp, Bremse_3.Radgeschw__VL/VR low bytes]
+// [REA audit_gen1_02d #36/#68 + §5: request ~15 900 at max demand > 0x3700, so the ceiling sets E258; F5/F6: b5 + fake slip not needed]
+uint8_t gen1DemandValue(uint8_t fullValue)
+{
+  if (!gen1CeilingRequestActive())
+  {
+    return getLockTargetAdjustedValue(fullValue, false); // old method: demand scaled by the lock
+  }
+  if (lockRequestPercent() == 0)
+  {
+    return 0x00; // no lock asked for: no demand
+  }
+  return fullValue; // maximum demand, Bremse_4 sets how much of it the clutch gets
+}
+
+// Gen1: Motor_1 byte 6 (mechanical loss torque - the 02D SUBTRACTS it from
+// byte 1, OEM code §2.1). 0x00 = maximum demand, 0xFE = no drive torque.
+// Never 0xFF (= invalid, the unit then uses a 30 Nm default).
+// oemValue = the car's own byte 6 (OEM mode) or 0x00 (standalone), kept for
+// Stock / Expert like before.
+// [KM Motor_1.mechanisches_Motor_Verlustmomen 0.39 % MDI] [REA audit_gen1_02d #18/#25: E1A0 = E108 x b6/255, E1BA = b1 - b6 torque; 0xFF -> 0x780]
+uint8_t gen1LossTorqueByte(uint8_t oemValue)
+{
+  if (gen1CeilingRequestActive())
+  {
+    if (lockRequestPercent() == 0)
+    {
+      return 0xFE; // no lock: no drive torque
+    }
+    return 0x00; // maximum demand
+  }
+
+  switch (state.mode)
+  {
+  case MODE_FWD:
+    return getLockTargetAdjustedValue(0xFE, true); // 0xFE = no drive torque
+  case MODE_5050:
+    return 0x00; // was 0x16 (took ~22 Nm off); 0x00 is the real maximum (OEM code: spec_gen1_02d D11)
+  case MODE_6040:
+    return getLockTargetAdjustedValue(0x22, false); // bench-tuned constant
+  case MODE_7525:
+    return getLockTargetAdjustedValue(0x50, false); // bench-tuned constant
+  default:
+    return oemValue; // Stock / Expert: unchanged
+  }
+}
+
+// ===== Our frames vs the car's (V11.00.7) =====
+// One rule for every frame-edit generation, in both modes: a block ON = the
+// Haldex gets OUR whole frame for that ID (built by the standalone builders,
+// exactly what the bench sends) and the car's copy is held back; OFF = the
+// car's own frame goes through untouched. Before V11.00.7 normal mode instead
+// edited a few bytes of the car's frame, and some blocks (Gen4 Motor_2 /
+// Getriebe_1 ...) had no edit at all, so "on" and "off" were the same there and
+// the car's brake / handbrake / gear bits always reached the unit - which is why
+// Long Learn could reach 100 % on the bench and not in the car.
+
+// Effective mode is Stock: base mode Stock with no force trigger, or a trigger
+// whose configured value is Stock. Stock = untouched passthrough, always.
+// V11.00.12: Expert counts as Stock while the live point sits in a PT area of the
+// map (forced Expert from TC / hazards / button / drive mode included). The PT
+// state is worked out here, not in updateLockTarget(), because the frame task
+// stops calling that while the car's frames are going through.
+bool stockEffective()
+{
+  const int inUse = modeInUse();
+  if (inUse == MODE_STOCK)
+  {
+    return true;
+  }
+  return expertPtUpdate(inUse == MODE_EXPERT);
+}
+
+// Are our frames going to the Haldex right now?
+bool ownFramesActive()
+{
+  // 2026-12-08: SavvyCAN logging (analyzerMode / analyzerSerial) no longer stops our
+  // frames - it used to, so every logged "50:50" was really Stock passthrough.
+  if (isStandalone)
+  {
+    return true; // standalone: our frames are the bus
+  }
+  if (frameEditGenIdx(haldexGeneration) < 0)
+  {
+    return false; // no frame-edit blocks (Gen4.1 / Ford ...): normal mode passes the car's frames
+  }
+  if (disableController)
+  {
+    return false; // controller disabled = hard passthrough
+  }
+  if (haldexLearnActive || longLearnActive)
+  {
+    // Learn and Long Learn run whatever the mode (Stock / FWD / 50:50 / Expert ...). 2026-11-27: checked before
+    // the quiet-bus test, so a Learn started in OEM mode keeps its frames going even if the car's bus drops out.
+    return true;
+  }
+  if (!hasCANChassis)
+  {
+    return false; // the car's bus is quiet (parked): send nothing, so the Haldex can sleep
+  }
+  return !stockEffective();
+}
+
+// lockTarget from the mode, force triggers, lock gates and learn table, with
+// the optional ramps when lockReleaseEnabled (dt-based, so any call rate works):
+// rising takes lockEngageRampMs and falling lockReleaseRampMs for a full
+// 0-100 travel, 0 ms = instant (Edge ms ramps; upstream has a %/s release
+// rate only). Called by the 100 ms standalone bucket (both modes) and, on the
+// generations without frame-edit blocks, for every car frame.
+// Edge: the read + compute + store runs under stateMutex so lockTarget is never
+// worked out from a half-written expert map, learn table or mode. Nothing
+// called from here takes the mutex.
+// updateLockTarget(): takes the mutex itself. No firmware caller today; kept
+// for the native tests, which run without a scheduler hold. Never call it from
+// a frame builder or the CHS hold (it would block on the held mutex).
+void updateLockTarget()
+{
   StateLock stateLock;
+  updateLockTargetLocked();
+}
 
-  // Calculate raw lock target then (optionally) apply rate-limited slewing.
-  // When lockReleaseEnabled is false, all transitions to new lock % are instantaneous.
-  // When enabled, falling transitions take `lockReleaseRampMs` ms for a full
-  // release so the clutch opens gradually rather than snapping, and rising
-  // transitions take `lockEngageRampMs` ms (0 = instantaneous, the default).
-  static float smoothed_lock_target = 0.0f;
-  static uint32_t last_lock_ms = 0;
+// updateLockTargetLocked(): the firmware's only entry. Both callers already
+// hold the mutex: frames100 inside the standalone scheduler's 100 ms bucket
+// hold, and the CHS Gen4.1 normal-mode path inside its own take.
+void updateLockTargetLocked()
+{
+  static float smoothedLockTarget = 0.0f;
+  static uint32_t lastLockMs = 0;
 
-  const float raw_target = get_lock_target_adjustment(); // calculate raw lock target based on mode, overrides, and learn table
+  const float rawTarget = getLockTargetAdjustment();
+  const uint32_t nowMs = millis();
 
   if (!lockReleaseEnabled)
   {
-    smoothed_lock_target = raw_target; // instant: bypass rate limit
-    last_lock_ms = millis();
+    smoothedLockTarget = rawTarget; // instant: no rate limit
   }
   else
   {
-    const uint32_t now_ms = millis();
-    const float dt_s = (last_lock_ms == 0) ? 0.0f : (float)(now_ms - last_lock_ms) / 1000.0f;
-    last_lock_ms = now_ms;
-
-    smoothed_lock_target = lock_rate_limit_step(smoothed_lock_target, raw_target,
-                                                lockEngageRampMs, lockReleaseRampMs, dt_s);
+    const float dtS = (lastLockMs == 0) ? 0.0f : (float)(nowMs - lastLockMs) / 1000.0f;
+    smoothedLockTarget = lockRateLimitStep(smoothedLockTarget, rawTarget,
+                                           lockEngageRampMs, lockReleaseRampMs, dtS);
   }
-  lock_target = smoothed_lock_target;
+  lastLockMs = nowMs;
+  lockTarget = smoothedLockTarget;
+}
 
-  // If the incoming frame is a known frame for this generation and its bit is
-  // cleared, skip all editing.  If its bit is set, allow editing
+// ===== Edge pure seams =====
+// Declared in OpenHaldexC6_Calculations.h. No Arduino / TWAI / NVS symbols, so
+// env:native compiles this file and the tests exercise the shipped code.
+
+// Speed-disengage window. A bound of 0 disables that side.
+bool speedDisengageOk(uint16_t speed, uint16_t disengageUnder, uint16_t disengageAbove)
+{
+  const bool aboveLower = (disengageUnder == 0) || (speed >= disengageUnder);
+  const bool belowUpper = (disengageAbove == 0) || (speed <= disengageAbove);
+  return aboveLower && belowUpper;
+}
+
+// Sharp entry, deadband exit; hysteresis 0 reduces exactly to speedDisengageOk.
+// The `speed + hysteresis` form keeps the maths unsigned-safe near a small
+// bound, and the upper cast prevents a u16 overflow.
+bool disengageGateHysteresis(uint16_t speed, uint16_t disengageUnder, uint16_t disengageAbove,
+                             uint16_t hysteresis, bool currentlyEnabled)
+{
+  if (!currentlyEnabled)
   {
-    int _feGen = frameEditGenIdx(haldexGeneration);
-    if (_feGen >= 0)
+    return speedDisengageOk(speed, disengageUnder, disengageAbove); // not engaged yet: nominal band
+  }
+  const bool aboveLower = (disengageUnder == 0) ||
+                          ((uint32_t)speed + hysteresis >= disengageUnder);
+  const bool belowUpper = (disengageAbove == 0) ||
+                          (speed <= (uint32_t)disengageAbove + hysteresis);
+  return aboveLower && belowUpper;
+}
+
+// A raw edge must hold for `threshold` consecutive disagreeing frames before it
+// is accepted; any agreeing frame resets the counter.
+bool debounceForceFlag(bool raw, bool debounced, uint8_t &counter, uint8_t threshold)
+{
+  if (raw == debounced)
+  {
+    counter = 0; // nothing pending
+    return debounced;
+  }
+  if (threshold <= 1)
+  {
+    counter = 0; // no debounce: accept the edge on the first frame
+    return raw;
+  }
+  if (++counter >= threshold)
+  {
+    counter = 0;
+    return raw;
+  }
+  return debounced;
+}
+
+bool isStrictlyAscendingU16(const uint16_t *arr, uint8_t count)
+{
+  for (uint8_t i = 1; i < count; i++)
+  {
+    if (arr[i] <= arr[i - 1])
     {
-      for (uint16_t _i = 0; _i < frameEditBlockCount; _i++)
-      {
-        if (frameEditBlocks[_i].genIdx == (uint8_t)_feGen &&
-            frameEditBlocks[_i].canId == rx_message_chs.identifier)
-        {
-          if (!frameEditEnabled((uint8_t)_feGen, frameEditBlocks[_i].bit))
-            return; // block disabled -> pass the car's real frame through untouched
-          break;
-        }
-      }
+      return false;
     }
   }
+  return true;
+}
 
-  // begin frame parsing / editting
-  // edit the frames if configured as Gen1...
-  if (haldexGeneration == 1)
+// Piecewise-linear steering curve (0-100 % lock multiplier for |angle| deg).
+float steeringCurvePercent(float angle, const uint16_t *arr, const uint8_t *scale, uint8_t count)
+{
+  if (count < 2)
+    return 100.0f;
+  angle = constrain(angle, 0, (float)arr[count - 1]);
+  if (angle >= arr[count - 1])
+    return constrain((float)scale[count - 1], 0, 100);
+
+  for (uint8_t i = 0; i < count - 1; i++)
   {
-    switch (rx_message_chs.identifier)
+    if (angle <= arr[i + 1])
     {
-    case MOTOR1_ID:
-      rx_message_chs.data[0] = 0x00;
-      rx_message_chs.data[1] = get_lock_target_adjusted_value(0xFE, false);
-      rx_message_chs.data[2] = 0x21;
-      rx_message_chs.data[3] = get_lock_target_adjusted_value(0x4E, false);
-      rx_message_chs.data[4] = get_lock_target_adjusted_value(0xFE, false);
-      rx_message_chs.data[5] = get_lock_target_adjusted_value(0xFE, false);
-      appliedTorque = rx_message_chs.data[6];
-
-      switch (state.mode)
-      {
-      case MODE_FWD:
-        appliedTorque = get_lock_target_adjusted_value(0xFE, true);
-        break;
-      case MODE_5050:
-        appliedTorque = get_lock_target_adjusted_value(0x16, false);
-        break;
-      case MODE_6040:
-        appliedTorque = get_lock_target_adjusted_value(0x22, false);
-        break;
-      case MODE_7525:
-        appliedTorque = get_lock_target_adjusted_value(0x50, false);
-        break;
-      default:
-        break;
-      }
-
-      rx_message_chs.data[6] = appliedTorque;
-      rx_message_chs.data[7] = 0x00;
-      break;
-    case MOTOR3_ID:
-      rx_message_chs.data[2] = get_lock_target_adjusted_value(0xFE, false);
-      rx_message_chs.data[7] = get_lock_target_adjusted_value(0xFE, false);
-      break;
-    case BRAKES1_ID:
-      rx_message_chs.data[1] = get_lock_target_adjusted_value(0x00, false);
-      rx_message_chs.data[2] = 0x00;
-      rx_message_chs.data[3] = get_lock_target_adjusted_value(0x0A, false);
-      break;
-    case BRAKES3_ID:
-      rx_message_chs.data[0] = get_lock_target_adjusted_value(0xFE, false);
-      rx_message_chs.data[1] = 0x0A;
-      rx_message_chs.data[2] = get_lock_target_adjusted_value(0xFE, false);
-      rx_message_chs.data[3] = 0x0A;
-      rx_message_chs.data[4] = 0x00;
-      rx_message_chs.data[5] = 0x0A;
-      rx_message_chs.data[6] = 0x00;
-      rx_message_chs.data[7] = 0x0A;
-      break;
+      const float denom = (float)arr[i + 1] - (float)arr[i];
+      const float ratio = (denom > 0) ? ((angle - arr[i]) / denom) : 0;
+      const float v0 = scale[i];
+      const float v1 = scale[i + 1];
+      return constrain(v0 + ((v1 - v0) * ratio), 0, 100);
     }
   }
+  return 100.0f;
+}
 
-  // edit the frames if configured as Gen2...
-  if (haldexGeneration == 2)
+// Inverse of steeringCurveFromTaper for display: the lock stays 100 % up to
+// start (the breakpoint before the first value below 100) and reaches the floor
+// (the last value) at full (the first breakpoint holding the floor). Exact for
+// curves built by steeringCurveFromTaper, best effort for hand-edited ones.
+void steeringTaperFromCurve(const uint16_t *arr, const uint8_t *scale, uint8_t count,
+                            uint16_t &startDeg, uint16_t &fullDeg, uint8_t &floorPct)
+{
+  floorPct = scale[count - 1];
+  startDeg = arr[count - 1];
+  for (uint8_t i = 1; i < count; i++)
   {
-    switch (rx_message_chs.identifier)
+    if (scale[i] < 100)
     {
-    case MOTOR1_ID:
-      rx_message_chs.data[1] = get_lock_target_adjusted_value(0xFE, false);
-      rx_message_chs.data[2] = 0x21;
-      rx_message_chs.data[3] = get_lock_target_adjusted_value(0x4E, false);
-      rx_message_chs.data[6] = get_lock_target_adjusted_value(0xFE, false); // 0x20 in standalone - same as gen1?
-      break;
-    case MOTOR3_ID:
-      rx_message_chs.data[2] = get_lock_target_adjusted_value(0xFE, false);
-      rx_message_chs.data[7] = get_lock_target_adjusted_value(0x01, false);
-      break;
-    case BRAKES1_ID:
-      rx_message_chs.data[0] = get_lock_target_adjusted_value(0x80, false);
-      rx_message_chs.data[1] = get_lock_target_adjusted_value(0x41, false);
-      rx_message_chs.data[2] = get_lock_target_adjusted_value(0xFE, false);
-      rx_message_chs.data[3] = 0x0A;
-      break;
-    case BRAKES2_ID:
-      rx_message_chs.data[4] = get_lock_target_adjusted_value(0x7F, false);
-      rx_message_chs.data[5] = get_lock_target_adjusted_value(0xFE, false);
-      break;
-    case BRAKES3_ID:
-      rx_message_chs.data[0] = get_lock_target_adjusted_value(0xFE, false);
-      rx_message_chs.data[1] = 0x0A;
-      rx_message_chs.data[2] = get_lock_target_adjusted_value(0xFE, false);
-      rx_message_chs.data[3] = 0x0A;
-      rx_message_chs.data[4] = 0x00;
-      rx_message_chs.data[5] = 0x0A;
-      rx_message_chs.data[6] = 0x00;
-      rx_message_chs.data[7] = 0x0A;
-      break;
-
-    // ---- Transferred from standalone (gated off by default) ----------------
-    case BRAKES4_ID:
-      rx_message_chs.data[0] = 0x00;
-      rx_message_chs.data[1] = 0x00;
-      rx_message_chs.data[2] = 0x00;
-      rx_message_chs.data[3] = 0x00;
-      rx_message_chs.data[4] = 0x00;
-      rx_message_chs.data[5] = 0x00;
-      rx_message_chs.data[6] = BRAKES4_counter;
-      rx_message_chs.data[7] = BRAKES4_counter;
-      BRAKES4_counter = BRAKES4_counter + 10;
-      if (BRAKES4_counter > 0xF0)
-        BRAKES4_counter = 0;
-      break;
-    case BRAKES5_ID:
-      rx_message_chs.data[0] = 0xFE;
-      rx_message_chs.data[1] = 0x7F;
-      rx_message_chs.data[2] = 0x03;
-      rx_message_chs.data[3] = 0x00;
-      rx_message_chs.data[4] = 0x00;
-      rx_message_chs.data[5] = 0x00;
-      rx_message_chs.data[6] = BRAKES5_counter;
-      rx_message_chs.data[7] = BRAKES5_counter2;
-      BRAKES5_counter = BRAKES5_counter + 10;
-      if (BRAKES5_counter > 0xF0)
-        BRAKES5_counter = 0;
-      BRAKES5_counter2 = BRAKES5_counter2 + 10;
-      if (BRAKES5_counter2 > 0xF3)
-        BRAKES5_counter2 = 3;
-      break;
-    case BRAKES9_ID:
-      rx_message_chs.data[0] = BRAKES9_counter;
-      rx_message_chs.data[1] = BRAKES9_counter2;
-      rx_message_chs.data[2] = 0x00;
-      rx_message_chs.data[3] = 0x00;
-      rx_message_chs.data[4] = 0x00;
-      rx_message_chs.data[5] = 0x00;
-      rx_message_chs.data[6] = 0x02;
-      rx_message_chs.data[7] = 0x00;
-      BRAKES9_counter = BRAKES9_counter + 10;
-      if (BRAKES9_counter > 0xF1)
-        BRAKES9_counter = 0x11;
-      BRAKES9_counter2 = BRAKES9_counter2 + 10;
-      if (BRAKES9_counter2 > 0xF0)
-        BRAKES9_counter2 = 0x00;
-      break;
-    case BRAKES10_ID:
-      rx_message_chs.data[0] = 0xA6;
-      rx_message_chs.data[1] = BRAKES10_counter;
-      rx_message_chs.data[2] = 0x75;
-      rx_message_chs.data[3] = 0xD4;
-      rx_message_chs.data[4] = 0x51;
-      rx_message_chs.data[5] = 0x47;
-      rx_message_chs.data[6] = 0x1D;
-      rx_message_chs.data[7] = 0x0F;
-      BRAKES10_counter = BRAKES10_counter + 1;
-      if (BRAKES10_counter > 0xF)
-        BRAKES10_counter = 0;
-      break;
-    case MOTOR5_ID:
-      rx_message_chs.data[0] = 0xFE;
-      rx_message_chs.data[1] = 0x00;
-      rx_message_chs.data[2] = 0x00;
-      rx_message_chs.data[3] = 0x00;
-      rx_message_chs.data[4] = 0x00;
-      rx_message_chs.data[5] = 0x00;
-      rx_message_chs.data[6] = 0x00;
-      rx_message_chs.data[7] = MOTOR5_counter;
-      MOTOR5_counter++;
-      break;
-    case MOTOR2_ID:
-      rx_message_chs.data[0] = 0x00;
-      rx_message_chs.data[1] = 0x30;
-      rx_message_chs.data[2] = 0x00;
-      rx_message_chs.data[3] = 0x0A;
-      rx_message_chs.data[4] = 0x0A;
-      rx_message_chs.data[5] = 0x10;
-      rx_message_chs.data[6] = 0xFE;
-      rx_message_chs.data[7] = 0xFE;
-      break;
-    case mLW_1:
-      rx_message_chs.data[0] = 0x20;
-      rx_message_chs.data[1] = 0x00;
-      rx_message_chs.data[2] = 0x00;
-      rx_message_chs.data[3] = 0x00;
-      rx_message_chs.data[4] = 0x80;
-      rx_message_chs.data[5] = mLW_1_counter;
-      rx_message_chs.data[6] = 0x00;
-      mLW_1_crc = 255 - (rx_message_chs.data[0] + rx_message_chs.data[1] + rx_message_chs.data[2] + rx_message_chs.data[3] + rx_message_chs.data[5]);
-      rx_message_chs.data[7] = mLW_1_crc;
-      mLW_1_counter = mLW_1_counter + 16;
-      if (mLW_1_counter >= 0xF0)
-        mLW_1_counter = 0;
-      break;
-    case mKombi_1:
-      rx_message_chs.data[0] = 0x00;
-      rx_message_chs.data[1] = 0x02;
-      rx_message_chs.data[2] = 0x00;
-      rx_message_chs.data[3] = 0x00;
-      rx_message_chs.data[4] = 0x36;
-      rx_message_chs.data[5] = 0x00;
-      rx_message_chs.data[6] = 0x00;
-      rx_message_chs.data[7] = 0x00;
+      startDeg = arr[i - 1];
       break;
     }
   }
-
-  // edit the frames if configured as Gen4...
-  if (haldexGeneration == 4)
+  fullDeg = arr[count - 1];
+  for (uint8_t i = 0; i < count; i++)
   {
-    switch (rx_message_chs.identifier)
+    if (scale[i] == floorPct && (i == 0 || scale[i - 1] > floorPct))
     {
-    case mLW_1:
-      rx_message_chs.data[0] = lws_2[mLW_1_counter][0];
-      rx_message_chs.data[1] = lws_2[mLW_1_counter][1];
-      rx_message_chs.data[2] = lws_2[mLW_1_counter][2];
-      rx_message_chs.data[3] = lws_2[mLW_1_counter][3];
-      rx_message_chs.data[4] = lws_2[mLW_1_counter][4];
-      rx_message_chs.data[5] = lws_2[mLW_1_counter][5];
-      rx_message_chs.data[6] = lws_2[mLW_1_counter][6];
-      rx_message_chs.data[7] = lws_2[mLW_1_counter][7];
-      mLW_1_counter++;
-      if (mLW_1_counter > 15)
-      {
-        mLW_1_counter = 0;
-      }
-      break;
-    case MOTOR1_ID:
-      rx_message_chs.data[1] = get_lock_target_adjusted_value(0xFE, false);
-      rx_message_chs.data[2] = get_lock_target_adjusted_value(0x20, false);
-      rx_message_chs.data[3] = get_lock_target_adjusted_value(0x4E, false);
-      rx_message_chs.data[4] = get_lock_target_adjusted_value(0xFE, false);
-      rx_message_chs.data[5] = get_lock_target_adjusted_value(0xFE, false);
-      rx_message_chs.data[6] = get_lock_target_adjusted_value(0x16, false);
-      rx_message_chs.data[7] = get_lock_target_adjusted_value(0xFE, false);
-      break;
-    case BRAKES1_ID:
-      rx_message_chs.data[0] = 0x20;
-      rx_message_chs.data[1] = 0x40;
-      rx_message_chs.data[4] = get_lock_target_adjusted_value(0xFE, false);
-      rx_message_chs.data[5] = get_lock_target_adjusted_value(0xFE, false);
-      break;
-    case BRAKES2_ID:
-      rx_message_chs.data[4] = get_lock_target_adjusted_value(0x7F, false);
-      break;
-    case BRAKES3_ID:
-      rx_message_chs.data[0] = get_lock_target_adjusted_value(0xB6, false);
-      rx_message_chs.data[1] = 0x07;
-      rx_message_chs.data[2] = get_lock_target_adjusted_value(0xCC, false);
-      rx_message_chs.data[3] = 0x07;
-      rx_message_chs.data[4] = get_lock_target_adjusted_value(0xD2, false);
-      rx_message_chs.data[5] = 0x07;
-      rx_message_chs.data[6] = get_lock_target_adjusted_value(0xD2, false);
-      rx_message_chs.data[7] = 0x07;
-      break;
-
-    case BRAKES4_ID:
-      if (haldexLearnActive || state.mode != MODE_5050)
-      {
-        appliedTorque = get_lock_target_adjusted_value(0x7F, false); // regulated clamp
-      }
-      else
-      {
-        appliedTorque = get_lock_target_adjusted_value(0xFE, false); // full clamp (27 bar)
-      }
-
-      rx_message_chs.data[0] = appliedTorque;
-      rx_message_chs.data[1] = 0x00;
-      rx_message_chs.data[2] = 0x00;
-      rx_message_chs.data[3] = 0x64;
-      rx_message_chs.data[4] = 0x00;
-      rx_message_chs.data[5] = 0x00;
-      rx_message_chs.data[6] = BRAKES4_counter;
-      BRAKES4_crc = 0;
-      for (uint8_t i = 0; i < 7; i++)
-      {
-        BRAKES4_crc ^= rx_message_chs.data[i];
-      }
-      rx_message_chs.data[7] = BRAKES4_crc;
-
-      BRAKES4_counter = BRAKES4_counter + 16;
-      if (BRAKES4_counter > 0xF0)
-      {
-        BRAKES4_counter = 0x00;
-      }
-      break;
-
-    // ---- Transferred from standalone (gated off by default) ----------------
-    case mKombi_1:
-      rx_message_chs.data[0] = 0x24;
-      rx_message_chs.data[1] = 0x00;
-      rx_message_chs.data[2] = 0x1D;
-      rx_message_chs.data[3] = 0xB9;
-      rx_message_chs.data[4] = 0x07;
-      rx_message_chs.data[5] = 0x42;
-      rx_message_chs.data[6] = 0x09;
-      rx_message_chs.data[7] = 0x81;
-      break;
-    case mKombi_3:
-      rx_message_chs.data[0] = 0x60;
-      rx_message_chs.data[1] = 0x43;
-      rx_message_chs.data[2] = 0x01;
-      rx_message_chs.data[3] = 0x10;
-      rx_message_chs.data[4] = 0x66;
-      rx_message_chs.data[5] = 0xF1;
-      rx_message_chs.data[6] = 0x03;
-      rx_message_chs.data[7] = 0x02;
-      break;
-    case mGate_Komf_1:
-      rx_message_chs.data[0] = 0x03;
-      rx_message_chs.data[1] = 0x11;
-      rx_message_chs.data[2] = 0x58;
-      rx_message_chs.data[3] = 0x00;
-      rx_message_chs.data[4] = 0x40;
-      rx_message_chs.data[5] = 0x00;
-      rx_message_chs.data[6] = 0x01;
-      rx_message_chs.data[7] = 0x08;
-      break;
-    case BRAKES11_ID:
-      rx_message_chs.data[0] = 0x00;
-      rx_message_chs.data[1] = 0xC0;
-      rx_message_chs.data[2] = 0x00;
-      rx_message_chs.data[3] = 0x00;
-      rx_message_chs.data[4] = 0x00;
-      rx_message_chs.data[5] = 0x00;
-      rx_message_chs.data[6] = 0x00;
-      rx_message_chs.data[7] = 0x00;
-      break;
-    case mKombi_2:
-      rx_message_chs.data[0] = 0x4C;
-      rx_message_chs.data[1] = 0x86;
-      rx_message_chs.data[2] = 0x85;
-      rx_message_chs.data[3] = 0x00;
-      rx_message_chs.data[4] = 0x00;
-      rx_message_chs.data[5] = 0x30;
-      rx_message_chs.data[6] = 0xFF;
-      rx_message_chs.data[7] = 0x04;
-      break;
-    case mDiagnose_1:
-      rx_message_chs.data[0] = 0x26;
-      rx_message_chs.data[1] = 0xF2;
-      rx_message_chs.data[2] = 0x03;
-      rx_message_chs.data[3] = 0x12;
-      rx_message_chs.data[4] = 0x70;
-      rx_message_chs.data[5] = 0x19;
-      rx_message_chs.data[6] = 0x25;
-      rx_message_chs.data[7] = mDiagnose_1_counter;
-      mDiagnose_1_counter++;
-      if (mDiagnose_1_counter > 0x1F)
-        mDiagnose_1_counter = 0;
-      break;
-    }
-  }
-
-  // edit the frames if configured as Gen5 (0AY) - frames left
-  // commented-out are so they can be re-enabled later if a required
-  if (haldexGeneration == 51)
-  {
-    switch (rx_message_chs.identifier)
-    {
-    // ---- Active (lock-modulated) -------------------------------------------
-    case MOTOR1_ID:
-      // PQ Motor_1 (0x280) - engine ECU broadcast.  Bytes 1..7 lock-adjusted to
-      // bias the haldex; byte 0 left at 0 (Fahrerwunschmoment).
-      rx_message_chs.data[0] = 0x00;                                        // Fahrerwunschmoment
-      rx_message_chs.data[1] = get_lock_target_adjusted_value(0xFE, false); // Fahrerwunschmoment
-      rx_message_chs.data[2] = get_lock_target_adjusted_value(0x20, false); // Motordrehzahl low
-      rx_message_chs.data[3] = get_lock_target_adjusted_value(0x4E, false); // Motordrehzahl high
-      rx_message_chs.data[4] = get_lock_target_adjusted_value(0xFE, false); // Fahrpedalwert
-      rx_message_chs.data[5] = get_lock_target_adjusted_value(0xFE, false); // inneres_Motor_Moment_ohne_extern
-      rx_message_chs.data[6] = get_lock_target_adjusted_value(0x16, false); // mechanisches_Motor_Verlustmoment
-      rx_message_chs.data[7] = get_lock_target_adjusted_value(0xFE, false); // inneres_Motor_Moment
-      break;
-
-    case BRAKES3_ID:
-      // PQ Bremse_3 (0x4A0) - per-wheel speeds (Radgeschw_VL/VR/HL/HR).
-      // Low bytes lock-adjusted, high bytes fixed at 0x07.
-      rx_message_chs.data[0] = get_lock_target_adjusted_value(0xB6, false); // Radgeschw_VL low
-      rx_message_chs.data[1] = 0x07;                                        // Radgeschw_VL high
-      rx_message_chs.data[2] = get_lock_target_adjusted_value(0xCC, false); // Radgeschw_VR low
-      rx_message_chs.data[3] = 0x07;                                        // Radgeschw_VR high
-      rx_message_chs.data[4] = get_lock_target_adjusted_value(0xD2, false); // Radgeschw_HL low
-      rx_message_chs.data[5] = 0x07;                                        // Radgeschw_HL high
-      rx_message_chs.data[6] = get_lock_target_adjusted_value(0xD2, false); // Radgeschw_HR low
-      rx_message_chs.data[7] = 0x07;                                        // Radgeschw_HR high
-      break;
-
-    case BRAKES4_ID:
-      // PQ Bremse_4 (0x2A0) - ABS coupling moment.  Byte 0 is a signed offset
-      // around 0x7F (matches standalone: get_lock_target_adjusted_value(0x7F) - 0x7F).
-      // data[6] is rolling counter (16-step), data[7] is XOR-CRC over data[0..6].
-      rx_message_chs.data[0] = get_lock_target_adjusted_value(0x7F, false) - 0x7F; // ABS_Vorgabewert_hinten_Kupplung
-      rx_message_chs.data[1] = 0x00;
-      rx_message_chs.data[2] = 0x00;
-      rx_message_chs.data[3] = 0x64;
-      rx_message_chs.data[4] = 0x00;
-      rx_message_chs.data[5] = 0x00;
-      rx_message_chs.data[6] = BRAKES4_counter;
-      BRAKES4_crc = 0;
-      for (uint8_t i = 0; i < 7; i++)
-      {
-        BRAKES4_crc ^= rx_message_chs.data[i];
-      }
-      rx_message_chs.data[7] = BRAKES4_crc;
-
-      BRAKES4_counter = BRAKES4_counter + 16;
-      if (BRAKES4_counter > 0xF0)
-      {
-        BRAKES4_counter = 0x00;
-      }
-      break;
-
-    case mLW_1:
-      // PQ LW_1 (0x0C2) - steering-angle replay table; not lock-modulated.
-      rx_message_chs.data[0] = lws_2[mLW_1_counter][0];
-      rx_message_chs.data[1] = lws_2[mLW_1_counter][1];
-      rx_message_chs.data[2] = lws_2[mLW_1_counter][2];
-      rx_message_chs.data[3] = lws_2[mLW_1_counter][3];
-      rx_message_chs.data[4] = lws_2[mLW_1_counter][4];
-      rx_message_chs.data[5] = lws_2[mLW_1_counter][5];
-      rx_message_chs.data[6] = lws_2[mLW_1_counter][6];
-      rx_message_chs.data[7] = lws_2[mLW_1_counter][7];
-      mLW_1_counter++;
-      if (mLW_1_counter > 15)
-        mLW_1_counter = 0;
-      break;
-
-    // ---- Inactive frames restored (gated off by default via frameEditMask) --
-    case BRAKES1_ID:
-      // PQ Bremse_1 (0x1A0) - ABS/ESP main broadcast.  Static in standalone.
-      rx_message_chs.data[0] = 0x20;
-      rx_message_chs.data[1] = 0x40;
-      rx_message_chs.data[2] = 0xF0;
-      rx_message_chs.data[3] = 0x07;
-      rx_message_chs.data[4] = 0xFE;
-      rx_message_chs.data[5] = 0xFE;
-      rx_message_chs.data[6] = 0x00;
-      rx_message_chs.data[7] = BRAKES1_counter;
-      if (++BRAKES1_counter > 0x1F)
-        BRAKES1_counter = 10;
-      break;
-
-    case mGetriebe_2:
-      // PQ Getriebe_2 (0x540) - transmission status; needed by DTC 17497 but static.
-      rx_message_chs.data[0] = (mGetriebe_2_counter << 4) & 0xF0;
-      rx_message_chs.data[1] = 0x50;
-      rx_message_chs.data[2] = 0xFF;
-      rx_message_chs.data[3] = 0x00;
-      rx_message_chs.data[4] = 0xFF;
-      rx_message_chs.data[5] = 0x00;
-      rx_message_chs.data[6] = 0x00;
-      rx_message_chs.data[7] = 0xFF;
-      mGetriebe_2_counter = (mGetriebe_2_counter + 1) & 0x0F;
-      break;
-
-    case BRAKES5_ID:
-      // PQ Bremse_5 (0x4A8) - ESP brake-event broadcast.  Static in standalone.
-      rx_message_chs.data[0] = 0xFE;
-      rx_message_chs.data[1] = 0x7F;
-      rx_message_chs.data[2] = 0x03;
-      rx_message_chs.data[3] = 0x00;
-      rx_message_chs.data[4] = 0x00;
-      rx_message_chs.data[5] = 0x00;
-      rx_message_chs.data[6] = BRAKES5_counter;
-      rx_message_chs.data[7] = BRAKES5_counter2;
-      BRAKES5_counter = BRAKES5_counter + 10;
-      if (BRAKES5_counter > 0xF0)
-        BRAKES5_counter = 0;
-      BRAKES5_counter2 = BRAKES5_counter2 + 10;
-      if (BRAKES5_counter2 > 0xF3)
-        BRAKES5_counter2 = 3;
-      break;
-
-    case BRAKES8_ID:
-      // PQ Bremse_8 (0x1AC) - ESP supplemental broadcast; dual rolling counters.
-      rx_message_chs.data[0] = BRAKES8_counter;
-      rx_message_chs.data[1] = BRAKES8_counter1;
-      rx_message_chs.data[2] = 0x00;
-      rx_message_chs.data[3] = 0x00;
-      rx_message_chs.data[4] = 0x69;
-      rx_message_chs.data[5] = 0x21;
-      rx_message_chs.data[6] = 0x00;
-      rx_message_chs.data[7] = 0xC1;
-      if (++BRAKES8_counter > 0x8F)
-        BRAKES8_counter = 0x80;
-      if (++BRAKES8_counter1 > 0x0F)
-        BRAKES8_counter1 = 0x00;
-      break;
-
-    case BRAKES2_ID:
-      // PQ Bremse_2 (0x5A0) - ESP/ABS sensor broadcast.  Now static in standalone
-      // (Querbeschleunigung was lock-adjusted historically; now 0x7F literal).
-      rx_message_chs.data[0] = 0x80;
-      rx_message_chs.data[1] = 0x7A;
-      rx_message_chs.data[2] = 0x05;
-      rx_message_chs.data[3] = BRAKES2_counter;
-      rx_message_chs.data[4] = 0x7F;
-      rx_message_chs.data[5] = 0xCA;
-      rx_message_chs.data[6] = 0x1B;
-      rx_message_chs.data[7] = 0xAB;
-      BRAKES2_counter = BRAKES2_counter + 16;
-      if (BRAKES2_counter > 0xF0)
-        BRAKES2_counter = 0;
-      break;
-
-    case MOTOR2_ID:
-      // PQ Motor_2 (0x288) - secondary engine broadcast.  Static in standalone.
-      rx_message_chs.data[0] = 0x00;
-      rx_message_chs.data[1] = 0x30;
-      rx_message_chs.data[2] = 0x00;
-      rx_message_chs.data[3] = 0x0A;
-      rx_message_chs.data[4] = 0x0A;
-      rx_message_chs.data[5] = 0x10;
-      rx_message_chs.data[6] = 0xFE;
-      rx_message_chs.data[7] = 0xFE;
-      break;
-
-    case MOTOR5_ID:
-      // PQ Motor_5 (0x480) - tertiary engine broadcast.  Static in standalone.
-      rx_message_chs.data[0] = 0xFE;
-      rx_message_chs.data[1] = 0x00;
-      rx_message_chs.data[2] = 0x00;
-      rx_message_chs.data[3] = 0x00;
-      rx_message_chs.data[4] = 0x00;
-      rx_message_chs.data[5] = 0x00;
-      rx_message_chs.data[6] = 0x00;
-      rx_message_chs.data[7] = MOTOR5_counter;
-      break;
-
-    case mKombi_1:
-      // PQ Kombi_1 (0x320) - instrument-cluster broadcast.  Static in standalone.
-      rx_message_chs.data[0] = 0x24;
-      rx_message_chs.data[1] = 0x00;
-      rx_message_chs.data[2] = 0x1D;
-      rx_message_chs.data[3] = 0xB9;
-      rx_message_chs.data[4] = 0x07;
-      rx_message_chs.data[5] = 0x42;
-      rx_message_chs.data[6] = 0x09;
-      rx_message_chs.data[7] = 0x81;
-      break;
-
-    case mKombi_3:
-      // PQ Kombi_3 (0x520) - cluster odometer/keys.  Static in standalone.
-      rx_message_chs.data[0] = 0x60;
-      rx_message_chs.data[1] = 0x43;
-      rx_message_chs.data[2] = 0x01;
-      rx_message_chs.data[3] = 0x10;
-      rx_message_chs.data[4] = 0x66;
-      rx_message_chs.data[5] = 0xF1;
-      rx_message_chs.data[6] = 0x03;
-      rx_message_chs.data[7] = 0x02;
-      break;
-
-    case mGate_Komf_1:
-      // PQ Gate_Komf_1 (0x390) - gateway-comfort broadcast.  Static in standalone.
-      rx_message_chs.data[0] = 0x03;
-      rx_message_chs.data[1] = 0x11;
-      rx_message_chs.data[2] = 0x58;
-      rx_message_chs.data[3] = 0x00;
-      rx_message_chs.data[4] = 0x40;
-      rx_message_chs.data[5] = 0x00;
-      rx_message_chs.data[6] = 0x01;
-      rx_message_chs.data[7] = 0x08;
-      break;
-
-    case BRAKES11_ID:
-      // PQ Bremse_11 (0x5B7) - extended brake frame.  Static in standalone.
-      rx_message_chs.data[0] = 0x00;
-      rx_message_chs.data[1] = 0xC0;
-      rx_message_chs.data[2] = 0x00;
-      rx_message_chs.data[3] = 0x00;
-      rx_message_chs.data[4] = 0x00;
-      rx_message_chs.data[5] = 0x00;
-      rx_message_chs.data[6] = 0x00;
-      rx_message_chs.data[7] = 0x00;
-      break;
-
-    case mSysteminfo_1:
-      // PQ Systeminfo_1 (0x5D0) - gateway vehicle-identity broadcast.  Static.
-      rx_message_chs.data[0] = 0x00;
-      rx_message_chs.data[1] = 0x24;
-      rx_message_chs.data[2] = 0x35;
-      rx_message_chs.data[3] = 0x0F;
-      rx_message_chs.data[4] = 0x39;
-      rx_message_chs.data[5] = 0x59;
-      rx_message_chs.data[6] = 0x00;
-      rx_message_chs.data[7] = 0x00;
-      break;
-
-    case mKombi_2:
-      // PQ Kombi_2 (0x420) - cluster temps.  Static in standalone.
-      rx_message_chs.data[0] = 0x4C;
-      rx_message_chs.data[1] = 0x86;
-      rx_message_chs.data[2] = 0x85;
-      rx_message_chs.data[3] = 0x00;
-      rx_message_chs.data[4] = 0x00;
-      rx_message_chs.data[5] = 0x30;
-      rx_message_chs.data[6] = 0xFF;
-      rx_message_chs.data[7] = 0x04;
-      break;
-
-    case mDiagnose_1:
-      // PQ Diagnose_1 (0x7D0) - diagnostic timestamp broadcast.  Static.
-      rx_message_chs.data[0] = 0x26;
-      rx_message_chs.data[1] = 0xF2;
-      rx_message_chs.data[2] = 0x03;
-      rx_message_chs.data[3] = 0x12;
-      rx_message_chs.data[4] = 0x70;
-      rx_message_chs.data[5] = 0x19;
-      rx_message_chs.data[6] = 0x25;
-      rx_message_chs.data[7] = mDiagnose_1_counter;
-      mDiagnose_1_counter++;
-      if (mDiagnose_1_counter > 0x1F)
-        mDiagnose_1_counter = 0;
-      break;
-    }
-  }
-
-  // edit the frames if configured as Gen5 (0CQ) - frames left
-  // commented-out are so they can be re-enabled later if a required
-  if (haldexGeneration == 50 || haldexGeneration == 52) // 0CQ + VAQ (clone base)
-  {
-    switch (rx_message_chs.identifier)
-    {
-    case ESP_18: // 0x135 - fixed response, static (transferred; gated off by default)
-      rx_message_chs.data[0] = 0x00;
-      rx_message_chs.data[1] = 0xC0;
-      rx_message_chs.data[2] = 0x00;
-      rx_message_chs.data[3] = 0x00;
-      rx_message_chs.data[4] = 0x00;
-      rx_message_chs.data[5] = 0x00;
-      rx_message_chs.data[6] = 0x00;
-      rx_message_chs.data[7] = 0x00;
-      break;
-    case ESP_19:
-      fill_esp19_wheel_speeds(rx_message_chs.data);
-      break;
-
-    case GETRIEBE_11:
-      rx_message_chs.data[0] = 0x00;                // checksum placeholder none affect
-      rx_message_chs.data[1] = GETRIEBE_11_counter; // rolling - 0x00>0x0F
-      rx_message_chs.data[2] = 0x00;                // Was 0xFE Torque intervention at the engine. Requests a short-term reduction or increase in torque from the ECU. This signal is only valid in combination with GE_MMom_Status (for MQB) or GE_MMom_Status_02 (for MLBevo).
-      rx_message_chs.data[3] = 0xFE;                // Pre-control torque (anticipatory torque request) (GE_MMom_Vorhalt_02)
-      rx_message_chs.data[4] = 0x00;                // Actual gear/range selected (5=P, 6=R, 7=N, 8=D, 9=S, 10=E, 13/14=T)
-      rx_message_chs.data[5] = 0x00;                // Shift sequence state (0=idle, 1=shift in progress, etc.) - does not affect (>0x00)
-      rx_message_chs.data[6] = 0x00;                // Power transmission status / clutch lock-up state - does not affect (>0x00)
-      rx_message_chs.data[7] = 0x00;                // Target gear of current shift
-
-      rx_message_chs.data[0] = calcChecksum(rx_message_chs.data, ID_SEQ_0AD); // for 0x0AD
-
-      GETRIEBE_11_counter++;
-      if (GETRIEBE_11_counter > 0x0F)
-      {
-        GETRIEBE_11_counter = 0;
-      }
-      break;
-
-    case MOTOR_12:
-      rx_message_chs.data[0] = 0x00;                                                    // checksum placeholder
-      rx_message_chs.data[1] = MOTOR_12_counter;                                        // rolling - 0x70>0x7F
-      rx_message_chs.data[2] = 0x00;                                                    // doesn't affect Negative available torque (maximum engine braking) (MO_Mom_neg_verfuegbar) - does not affect
-      rx_message_chs.data[3] = 0x00;                                                    // doesn't affect sometimes 0xC0, sometimes 0x00 Static torque limit
-      rx_message_chs.data[4] = 0x00;                                                    // doesn't affect sometimes 0x3A, somtimes 0x39 Dynamic torque limit
-      rx_message_chs.data[5] = 0x64;                                                    // doesn't affect Vehicle speed signal quality bit (0x64=good, 0x00=bad).  True?
-      rx_message_chs.data[6] = 0x0F;                                                    // Engine speed signal quality bit. Was 0xD4 - does affect.  Bool
-      rx_message_chs.data[7] = get_lock_target_adjusted_value(MOTOR_12_counter, false); // Engine speed / RPM was 0xAE affects.  >30 slows down.  Only adds 5%. Was 0x10 - does affect
-
-      rx_message_chs.data[0] = calcChecksum(rx_message_chs.data, ID_SEQ_0A8); // for 0x0A8
-
-      MOTOR_12_counter++;
-      if (MOTOR_12_counter > 0x7F)
-      {
-        MOTOR_12_counter = 0x70;
-      }
-      break;
-
-    case MOTOR_11:
-      // MQB Motor_11 (0x0A7) - dual packing selected by user "Fix Hunting" toggle.
-      //   fixHunting == false : V3 packing - works on 554C/D/H and 554K @ 100% lock.
-      //   fixHunting == true  : DBC-correct BPK packing - needed on 554K at partial
-      //                         lock (60/40, 70/30) where V3 packing causes hunting.
-      //   Danger Zone live    : BPK packing regardless (raised ceiling), see fill_motor11_bpk.
-      if (!fixHunting && !dangerZoneActive())
-      {
-        rx_message_chs.data[0] = 0x00;                                        // checksum placeholder
-        rx_message_chs.data[1] = MOTOR_11_counter;                            // rolling - 0x40>0x4F
-        rx_message_chs.data[2] = 0xFA;                                        // Raw target torque (unfiltered driver demand) (MO_Mom_Soll_Roh)
-        rx_message_chs.data[3] = 0xFA;                                        // Actual total torque output (Actual total torque output)
-        rx_message_chs.data[4] = 0x00;                                        // doesn't affect Total inertia torque component (MO_Mom_Traegheit_Summe)
-        rx_message_chs.data[5] = 0xFA;                                        // Filtered target torque (MO_Mom_Soll_gefiltert)
-        rx_message_chs.data[6] = get_lock_target_adjusted_value(0xFA, false); // (MO_Mom_Soll_01?).  Massive effect.  Was 0x78
-        rx_message_chs.data[7] = get_lock_target_adjusted_value(0xFA, false); // massive effect.  Was 0x3E
-      }
-      else
-      {
-        // ---- BPK packing (Fix Hunting on; needed for 554K @ partial lock) ----
-        fill_motor11_bpk(rx_message_chs.data, MOTOR_11_counter);
-      }
-
-      rx_message_chs.data[0] = calcChecksum(rx_message_chs.data, ID_SEQ_0A7); // for 0x0A7
-
-      MOTOR_11_counter++;
-      if (MOTOR_11_counter > 0x4F)
-      {
-        MOTOR_11_counter = 0x40;
-      }
-      break;
-
-    case ESP_14:                               // ESP_14 0x08A
-      rx_message_chs.data[0] = 0x00;           // checksum placeholder
-      rx_message_chs.data[1] = ESP_14_counter; // rolling - 0x10>0x1F
-      rx_message_chs.data[2] = 0x00;           // doesn't affect
-      rx_message_chs.data[3] = 0x00;           // doesn't affect sometimes 0xC0, sometimes 0x00
-
-      appliedTorque = get_lock_target_adjusted_value(0xFE, false);
-
-      // BR_Vorg_*_Max is the operating-RANGE ceiling (a permission envelope), not
-      // a torque request. Feeding it the CF-attenuated appliedTorque collapsed the
-      // declared ceiling to ~60% and capped PWM below stock's ~80%. esp14_range_max
-      // declares the full range scaled only by the RAW commanded lock fraction
-      // (lock_target), gated by the same lock-active signal appliedTorque already
-      // encodes (appliedTorque > 0 -> lock commanded).
-      {
-        const uint8_t rangeMax = esp14_range_max((uint8_t)lock_target, appliedTorque > 0);
-        rx_message_chs.data[5] = rangeMax; // BR_Vorg_Quer_Max   - full range at full command
-        rx_message_chs.data[7] = rangeMax; // BR_Vorg_Allrad_Max - full range at full command
-
-        // BR_Vorg_*_Min launch-PWM floor (esp14MinFloorPct, 0 = unchanged). Shared
-        // helper: floor % of full command through the learn-corrected path, clamped
-        // strictly below Max so the Haldex keeps room to modulate.
-        // (Danger Zone no longer pins Min here: on the 0CQ the pump duty follows
-        // the Motor_11 torque, see fill_motor11_bpk.)
-        uint8_t esp14Floor = esp14_min_floor(esp14MinFloorPct, rangeMax);
-        rx_message_chs.data[4] = esp14Floor; // BR_Vorg_Quer_Min
-        rx_message_chs.data[6] = esp14Floor; // BR_Vorg_Allrad_Min
-      }
-      // massive effects (4>7)
-
-      if (haldexGeneration == 52)
-      {
-        // VAQ (bench 2026-09-17, see Gen5_0CQ_VAQ_frames10): the front lock
-        // follows BR_Vorg_Quer_Min 1:1 in plain percent (0.4 %/bit) and only
-        // while BR_Status_Quer_ESP >= 3. The Allrad bytes (b6/b7) are not read.
-        const uint8_t quer = get_lock_target_adjusted_value(250, false);
-        rx_message_chs.data[3] = quer ? 0x20 : 0x00; // 4 = ESP requests cross lock / 0 deactivated
-        rx_message_chs.data[4] = quer;               // BR_Vorg_Quer_Min
-        rx_message_chs.data[5] = quer;               // BR_Vorg_Quer_Max = Min
-      }
-
-      rx_message_chs.data[0] = calcChecksum(rx_message_chs.data, ID_SEQ_08A); // for 0x08A
-
-      ESP_14_counter++;
-      if (ESP_14_counter > 0x1F)
-      {
-        ESP_14_counter = 0x10;
-      }
-      break;
-
-    case LWI_01:
-      rx_message_chs.data[0] = 0x00;           // checksum placeholder
-      rx_message_chs.data[1] = LWI_01_counter; // rolling - 0x10>0x1F
-      rx_message_chs.data[2] = 0x01;           // LWI_SensorStatus
-      rx_message_chs.data[3] = 0x00;           // LWI_Qbit_sub_daten
-      rx_message_chs.data[4] = 0x00;           // LWI_Qbit_Lendradwiken
-      rx_message_chs.data[5] = 0x00;           // LWI_lendradwinken
-      rx_message_chs.data[6] = 0x00;           // LWI_lendradw_geschw
-      rx_message_chs.data[7] = 0x00;           // LWI_lendradw_geschw Unit Degress of Arc per Second
-
-      rx_message_chs.data[0] = calcChecksum(rx_message_chs.data, ID_SEQ_086); // for 0x086
-
-      LWI_01_counter++;
-      if (LWI_01_counter > 0x1F)
-      {
-        LWI_01_counter = 0x10;
-      }
-      break;
-
-    case MOTOR_20:
-      rx_message_chs.data[0] = 0x00;             // checksum
-      rx_message_chs.data[1] = MOTOR_20_counter; // rolling - 0x00>0x0F && MO_Accelerator_Raw_Value_01!
-      rx_message_chs.data[2] = 0x40;             // no affect MO_Accelerator_Raw_Value_01 sss
-      rx_message_chs.data[3] = 0x40;             // no affect sometimes 0xC0, sometimes 0x00
-      rx_message_chs.data[4] = 0x19;             // no affect sometimes 0x3A, somtimes 0x39
-      rx_message_chs.data[5] = 0x59;             // no affect
-      rx_message_chs.data[6] = 0x7E;             // no affect
-      rx_message_chs.data[7] = 0xFE;             // no affect
-
-      rx_message_chs.data[0] = calcChecksum(rx_message_chs.data, ID_SEQ_121); // for 0x121
-
-      MOTOR_20_counter++;
-      if (MOTOR_20_counter > 0x0F)
-      {
-        MOTOR_20_counter = 0x00;
-      }
-      break;
-
-    case ESP_10:
-      rx_message_chs.data_length_code = 8;                                    // DLC 8
-      rx_message_chs.data[0] = 0x00;                                          // checksum placeholder
-      rx_message_chs.data[1] = ESP_10_counter;                                // rolling - 0x00>0x0F
-      rx_message_chs.data[2] = 0x01;                                          // no affect all these affect, find which one
-      rx_message_chs.data[3] = 0x04;                                          // no effect sometimes 0xC0, sometimes 0x00
-      rx_message_chs.data[4] = 0x00;                                          // no effect sometimes 0x3A, somtimes 0x39
-      rx_message_chs.data[5] = 0x40;                                          // no effect
-      rx_message_chs.data[6] = 0x00;                                          // no effect
-      rx_message_chs.data[7] = 0xFF;                                          // this affects(!) - a good 40%.  Was 0xFF
-      rx_message_chs.data[0] = calcChecksum(rx_message_chs.data, ID_SEQ_116); // for 0x116
-
-      ESP_10_counter++;
-      if (ESP_10_counter > 0x0F)
-      {
-        ESP_10_counter = 0x00;
-      }
-      break;
-
-    case ESP_05:                                                              // ESP_05 0x106
-      rx_message_chs.data_length_code = 8;                                    // DLC 8
-      rx_message_chs.data[0] = 0x00;                                          // checksum
-      rx_message_chs.data[1] = ESP_05_counter;                                // rolling - 0x80>0x8F
-      rx_message_chs.data[2] = 0x64;                                          // no effect
-      rx_message_chs.data[3] = 0xC0;                                          // this affects(!) sometimes 0xC0, sometimes 0x00
-      rx_message_chs.data[4] = 0x00;                                          // no effect sometimes 0x3A, somtimes 0x39
-      rx_message_chs.data[5] = 0x00;                                          // no effect
-      rx_message_chs.data[6] = 0xFD;                                          // no effect
-      rx_message_chs.data[7] = 0x00;                                          // this affects(!) - on/off.  Was 0x10.  0x00 doesn't hurt
-      rx_message_chs.data[0] = calcChecksum(rx_message_chs.data, ID_SEQ_106); // for 0x106
-
-      ESP_05_counter++;
-      if (ESP_05_counter > 0x8F)
-      {
-        ESP_05_counter = 0x80;
-      }
-      break;
-
-    case EPB_01:                               // EPB_01 0x104
-      rx_message_chs.data_length_code = 8;     // DLC 8
-      rx_message_chs.data[0] = 0x00;           // checksum
-      rx_message_chs.data[1] = EPB_01_counter; // rolling - 0x30>0x3F - none affect
-      rx_message_chs.data[2] = 0xA6;
-      rx_message_chs.data[3] = 0x00; // sometimes 0xC0, sometimes 0x00
-      rx_message_chs.data[4] = 0xE6; // sometimes 0x3A, somtimes 0x39
-      rx_message_chs.data[5] = 0x00;
-      rx_message_chs.data[6] = 0x00;
-      rx_message_chs.data[7] = 0x31;
-      rx_message_chs.data[0] = calcChecksum(rx_message_chs.data, ID_SEQ_104); // for 0x104
-
-      EPB_01_counter++;
-      if (EPB_01_counter > 0x3F)
-      {
-        EPB_01_counter = 0x30;
-      }
-      break;
-
-    case ESP_02:                                                              // ESP_02 0x10B
-      rx_message_chs.data[0] = 0x00;                                          // checksum
-      rx_message_chs.data[1] = ESP_02_counter;                                // rolling - 0x00>0x1F
-      rx_message_chs.data[2] = 0x7E;                                          // doesn't effect one of these affects, find which one - doesn't affect
-      rx_message_chs.data[3] = 0x0F;                                          // doesn't effect sometimes 0xC0, sometimes 0x00
-      rx_message_chs.data[4] = 0x82;                                          // doesn't effect sometimes 0x3A, somtimes 0x39
-      rx_message_chs.data[5] = 0x0C;                                          // doesn't effect rolling?
-      rx_message_chs.data[6] = 0x40;                                          // doesn't efffect
-      rx_message_chs.data[7] = 0x00;                                          // doesn't effect
-      rx_message_chs.data[0] = calcChecksum(rx_message_chs.data, ID_SEQ_101); // for 0x101
-
-      ESP_02_counter++;
-      if (ESP_02_counter > 0x1F)
-      {
-        ESP_02_counter = 0x00;
-      }
-      break;
-
-    case ESP_21:
-      rx_message_chs.data[0] = 0x00;           // checksum
-      rx_message_chs.data[1] = ESP_21_counter; // rolling - 0x00>0x1F
-      rx_message_chs.data[2] = 0x1F;           // in diagnosis? none affect
-      rx_message_chs.data[3] = 0x80;           // sometimes 0xC0, sometimes 0x00
-      rx_message_chs.data[4] = 0x00;           // sometimes 0x3A, somtimes 0x39
-      rx_message_chs.data[5] = 0x00;
-      rx_message_chs.data[6] = 0x00;
-      rx_message_chs.data[7] = 0x00;
-      rx_message_chs.data[0] = calcChecksum(rx_message_chs.data, ID_SEQ_0fd); // for 0x0fd
-
-      ESP_21_counter++;
-      if (ESP_21_counter > 0x1F)
-      {
-        ESP_21_counter = 0x00;
-      }
-      break;
-
-    case KOMBI_01:
-      rx_message_chs.data[0] = 0x10; // angle of turn (block 011) low byte
-      rx_message_chs.data[1] = 0x20; // checksum (0x20>0x2F)
-      rx_message_chs.data[2] = 0x02; //
-      rx_message_chs.data[3] = 0x00; //
-      rx_message_chs.data[4] = 0x0C; //
-      rx_message_chs.data[5] = 0x00; //
-      rx_message_chs.data[6] = 0x00; //
-      rx_message_chs.data[7] = 0x24; //
-      break;
-
-    case ESP_23:
-      rx_message_chs.data[0] = 0x00;                                          // checksum placeholder no effect
-      rx_message_chs.data[1] = ESP_23_counter;                                // ESP_23_counter;           // no effect B high byte
-      rx_message_chs.data[2] = 0xBF;                                          // no effect C
-      rx_message_chs.data[3] = 0x7F;                                          // no effect D
-      rx_message_chs.data[4] = 0x00;                                          // rate of change (block 010)
-      rx_message_chs.data[5] = 0x00;                                          // rate of change (block 010)
-      rx_message_chs.data[6] = 0x7C;                                          // rate of change (block 010)
-      rx_message_chs.data[7] = 0x78;                                          // rate of change (block 010)
-      rx_message_chs.data[0] = calcChecksum(rx_message_chs.data, ID_SEQ_5be); // for 0x5be
-
-      ESP_23_counter++;
-      if (ESP_23_counter > 0x1F)
-      {
-        ESP_23_counter = 0x00;
-      }
-      break;
-
-    case Parkhilfe_04:
-      rx_message_chs.data[0] = 0x00; // angle of turn (block 011) low byte
-      rx_message_chs.data[1] = 0x00; // no effect B high byte
-      rx_message_chs.data[2] = 0x00; // no effect C
-      rx_message_chs.data[3] = 0x00; // no effect D
-      rx_message_chs.data[4] = 0x00; // rate of change (block 010)
-      rx_message_chs.data[5] = 0x00; // rate of change (block 010)
-      rx_message_chs.data[6] = 0x00; // rate of change (block 010)
-      rx_message_chs.data[7] = 0x24; // rate of change (block 010)
-      break;
-
-    case GATEWAY_72:
-      rx_message_chs.data[0] = 0x50; //
-      rx_message_chs.data[1] = 0x80; //
-      rx_message_chs.data[2] = 0x00; //
-      rx_message_chs.data[3] = 0x00; //
-      rx_message_chs.data[4] = 0x05; //
-      rx_message_chs.data[5] = 0x10; //
-      rx_message_chs.data[6] = 0x01; //
-      rx_message_chs.data[7] = 0x78; //
-      break;
-
-    case GETRIEBE_14:
-      rx_message_chs.data[0] = 0x00; // Maximum possible acceleration (limited by gear/clutch)
-      rx_message_chs.data[1] = 0x00; // Charisma drive programme selected (affects shift mapping)
-      rx_message_chs.data[2] = 0x54; // Charisma system status
-      rx_message_chs.data[3] = 0x24; // Drag/friction loss torque in transmission
-      rx_message_chs.data[4] = 0x00; // Launch control active
-      rx_message_chs.data[5] = 0x60; //
-      rx_message_chs.data[6] = 0x01; //
-      rx_message_chs.data[7] = 0x51; //
-      break;
-
-    case MOTOR_14:
-      rx_message_chs.data[0] = 0x00;                                          // checksum
-      rx_message_chs.data[1] = MOTOR_14_counter;                              // 0x10 to 0x1F
-      rx_message_chs.data[2] = 0xE6;                                          // doesn't effect Start/stop system state (0=inactive, 1=stopping, 2=stopped, 3=restarting)
-      rx_message_chs.data[3] = 0x01;                                          // this affects(!) on/off Restart event flag
-      rx_message_chs.data[4] = 0xC8;                                          // doesn't effect Engine stop event flag
-      rx_message_chs.data[5] = 0x80;                                          // doesn't effect
-      rx_message_chs.data[6] = 0x00;                                          // doesn't effect
-      rx_message_chs.data[7] = 0x80;                                          // doesn't effect
-      rx_message_chs.data[0] = calcChecksum(rx_message_chs.data, ID_SEQ_3be); // for 0x3be
-
-      MOTOR_14_counter++;
-      if (MOTOR_14_counter > 0x1F)
-      {
-        MOTOR_14_counter = 0x10;
-      }
-      break;
-
-    case ESP_07:
-      rx_message_chs.data[0] = 0x00;                                          // checksum
-      rx_message_chs.data[1] = ESP_07_counter;                                // 0x20>0x2F
-      rx_message_chs.data[2] = 0x00;                                          // one of these affects, find which one
-      rx_message_chs.data[3] = 0x00;                                          // no effect
-      rx_message_chs.data[4] = 0x00;                                          // no effect
-      rx_message_chs.data[5] = 0x00;                                          // no efefct
-      rx_message_chs.data[6] = 0x00;                                          // no effect
-      rx_message_chs.data[7] = 0x00;                                          // no effect
-      rx_message_chs.data[0] = calcChecksum(rx_message_chs.data, ID_SEQ_392); // for 0x392
-
-      ESP_07_counter++;
-      if (ESP_07_counter > 0x1F)
-      {
-        ESP_07_counter = 0x00;
-      }
-      break;
-
-    case ESP_29:
-      rx_message_chs.data[0] = 0x00; //
-      rx_message_chs.data[1] = 0x20; // checksum (0x20>0x2F)?  Not in Savvy
-      rx_message_chs.data[2] = 0x59; //
-      rx_message_chs.data[3] = 0x00; //
-      rx_message_chs.data[4] = 0x00; //
-      rx_message_chs.data[5] = 0x00; //
-      rx_message_chs.data[6] = 0x00; //
-      rx_message_chs.data[7] = 0x00; //
-      break;
-
-    case MOTOR_07:
-      rx_message_chs.data[0] = 0xA0; // no effect from any
-      rx_message_chs.data[1] = 0x5A; //
-      rx_message_chs.data[2] = 0x56; //
-      rx_message_chs.data[3] = 0xA3; //
-      rx_message_chs.data[4] = 0x80; //
-      rx_message_chs.data[5] = 0xA0; //
-      rx_message_chs.data[6] = 0x59; //
-      rx_message_chs.data[7] = 0x01; //
-      break;
-
-    case CHARISMA_01:
-      rx_message_chs.data[0] = 0x00; // CHA_Target_Driving_Program_AGA & CHA_Target_Driving_Prior_ESP
-      rx_message_chs.data[1] = 0x00; // CHA_Target_Driving_Pri_Freewheel & void
-      rx_message_chs.data[2] = 0x22; // CHA_Target_Driving_Program_MO & CHA_Target_Driving_Program_GE
-      rx_message_chs.data[3] = 0x02; // CHA_Target_Driving_PR_ALR (inc. AWD) & CHA_Target_Driving_Program_MO_BZS
-      rx_message_chs.data[4] = 0x02; // CHA_Target_Driving_Project_DR & CHA_Target_Driving_Prior_VAQ
-      rx_message_chs.data[5] = 0x20; // CHA_Target_Driving_PR_AFS & CHA_Target_Driving_Program_RGS
-      rx_message_chs.data[6] = 0x02; // CHA_Target_Driving_Price_EPS & CHA_Target_Driving_Principal_ACC
-      rx_message_chs.data[7] = 0x02; // CHA_Target_Driving_Prior_SAK & CHA_Target_Driving_Program_MO_StSt
-      break;
-
-    case SYSTEMINFO_01:
-      rx_message_chs.data[0] = 0x84; //
-      rx_message_chs.data[1] = 0x3C; //
-      rx_message_chs.data[2] = 0x00; //
-      rx_message_chs.data[3] = 0x7F; //
-      rx_message_chs.data[4] = 0x14; //
-      rx_message_chs.data[5] = 0x00; //
-      rx_message_chs.data[6] = 0x00; //
-      rx_message_chs.data[7] = 0x00; //
-      break;
-
-    case MOTOR_CODE_01:
-      rx_message_chs.data[0] = 0x00;                                          // checksum
-      rx_message_chs.data[1] = MOTOR_CODE_01_counter;                         // rolling (10>1F)
-      rx_message_chs.data[2] = 0x2B;                                          //
-      rx_message_chs.data[3] = 0x53;                                          //
-      rx_message_chs.data[4] = 0x14;                                          //
-      rx_message_chs.data[5] = 0x14;                                          //
-      rx_message_chs.data[6] = 0xD7;                                          //
-      rx_message_chs.data[7] = 0x24;                                          //
-      rx_message_chs.data[0] = calcChecksum(rx_message_chs.data, ID_SEQ_641); // for 0x641
-
-      MOTOR_CODE_01_counter++;
-      if (MOTOR_CODE_01_counter > 0x1F)
-      {
-        MOTOR_CODE_01_counter = 0x10;
-      }
-      break;
-
-    case ESP_20:
-      rx_message_chs.data[0] = 0x00;                                          // checksum
-      rx_message_chs.data[1] = ESP_20_counter;                                // rolling (30>3F)
-      rx_message_chs.data[2] = 0x2B;                                          // no effect C
-      rx_message_chs.data[3] = 0x10;                                          // no effect D
-      rx_message_chs.data[4] = 0x00;                                          //
-      rx_message_chs.data[5] = 0x00;                                          //
-      rx_message_chs.data[6] = 0xE2;                                          //
-      rx_message_chs.data[7] = 0x79;                                          // BR_Tire circumference
-      rx_message_chs.data[0] = calcChecksum(rx_message_chs.data, ID_SEQ_65d); // for 0x65d
-
-      ESP_20_counter++;
-      if (ESP_20_counter > 0x3F)
-      {
-        ESP_20_counter = 0x30;
-      }
-      break;
-
-    case DIAGNOSE_01:
-      rx_message_chs.data[0] = 0x30; //
-      rx_message_chs.data[1] = 0x4D; //
-      rx_message_chs.data[2] = 0x58; //
-      rx_message_chs.data[3] = 0xA2; //
-      rx_message_chs.data[4] = 0x89; //
-      rx_message_chs.data[5] = 0x85; //
-      rx_message_chs.data[6] = 0x3F; // 0x3F OR 0xBF? (3F, then BF, then 3F, then BF...)
-      rx_message_chs.data[7] = 0x30; // 2D, then 2D, then 2E, then 2E, then 2F, then 2F... roll over? When?
-      break;
-
-    case KOMBI_02:
-      rx_message_chs.data[0] = 0x4D; // no effect from any
-      rx_message_chs.data[1] = 0x58; //
-      rx_message_chs.data[2] = 0xF2; //
-      rx_message_chs.data[3] = 0xEE; //
-      rx_message_chs.data[4] = 0x04; //
-      rx_message_chs.data[5] = 0x2B; //
-      rx_message_chs.data[6] = 0x00; //
-      rx_message_chs.data[7] = 0x78; //
+      fullDeg = arr[i];
       break;
     }
   }
 }
 
-// NVS init policy. Pure decision over two booleans, no Arduino/NVS symbols, so
-// the readEEP first-run/migrate/seed branch is host-tested under env:native.
-// See include/OpenHaldexC6_Calculations.h.
-EepInitAction eeprom_init_action(bool new_ns_seeded, bool legacy_ns_has_data)
+// The 5-point curve for Edge's three-knob taper: 100 % up to startDeg, a
+// straight line down to floorPct at fullDeg, floor beyond.
+void steeringCurveFromTaper(uint16_t startDeg, uint16_t fullDeg, uint8_t floorPct,
+                            uint16_t arr[steeringArrayCount], uint8_t scale[steeringArrayCount])
 {
-  // Already seeded on the canonical namespace -> nothing to migrate or write,
-  // just load. Checked first so a seeded device never re-reads legacy data.
-  if (new_ns_seeded)
-  {
-    return EEP_LOAD_EXISTING;
-  }
-  // Not seeded but the de-facto legacy namespace holds a prior install's
-  // settings -> migrate them forward so existing devices keep their config.
-  if (legacy_ns_has_data)
-  {
-    return EEP_MIGRATE_LEGACY;
-  }
-  // First ever run on a blank device -> write the compiled defaults.
-  return EEP_SEED_DEFAULTS;
+  if (floorPct > 100)
+    floorPct = 100;
+  if (fullDeg < startDeg)
+    fullDeg = startDeg;
+  arr[0] = 0;
+  arr[1] = startDeg;
+  arr[2] = (uint16_t)(((uint32_t)startDeg + fullDeg) / 2);
+  arr[3] = fullDeg;
+  arr[4] = (fullDeg < 360) ? 360 : (uint16_t)(fullDeg + 1);
+  scale[0] = 100;
+  scale[1] = 100;
+  scale[2] = (uint8_t)((100 + floorPct) / 2);
+  scale[3] = floorPct;
+  scale[4] = floorPct;
 }
 
-// Boot-time mapping from the persisted lastMode byte to the runtime drive mode.
-// Valid stored values are 0..5; anything else (e.g. a haldexGeneration number
-// like 41/50/51 that a prior bug wrote into lastMode) is not a real mode and
-// falls back to MODE_FWD, matching the original boot switch's default arm.
-openhaldex_mode_t mode_from_last_mode(uint8_t last_mode)
+uint16_t bpkEffectiveCeilingNm(uint16_t ceilingNm, bool dangerActive, uint16_t dangerNm)
 {
-  switch (last_mode)
+  uint16_t c = ceilingNm;
+  if (dangerActive && dangerNm > c)
+    c = dangerNm;
+  // The 10-bit field with offset -509 encodes at most +514 Nm: clamp to the
+  // 509 Nm signal maximum so a raised value can never wrap 0x3FF.
+  return (c > 509) ? 509 : c;
+}
+
+// %/s release rate (upstream's key: web, BLE, backup files) -> ms for a full
+// 0..100 travel: 100000 / rate. The one door for that key, so every path gets
+// the same range as the ms key and the NVS migration: at most 1000 ms (any rate
+// under 100 %/s lands on 1000 ms). A rate at or above what an instant (0 ms)
+// ramp reads back as (lockPctRateFromRampMs(0) = 500) maps to 0 ms, so a read
+// then write round trip keeps an instant release instant.
+uint16_t lockRampMsFromPctRate(uint16_t ratePerSec)
+{
+  if (ratePerSec >= lockPctRateFromRampMs(0))
+    return 0; // instant
+  if (ratePerSec < 100)
+    return 1000; // the 1 s ceiling
+  return (uint16_t)((100000UL + ratePerSec / 2) / ratePerSec);
+}
+
+// Inverse for reporting. 0 ms (instant) reads as the 500 %/s ceiling.
+uint16_t lockPctRateFromRampMs(uint16_t rampMs)
+{
+  if (rampMs == 0) return 500;
+  uint32_t r = (100000UL + rampMs / 2) / rampMs;
+  if (r < 5) r = 5;
+  if (r > 499) r = 499; // 500 is reserved for the instant (0 ms) release
+  return (uint16_t)r;
+}
+
+float lockRateLimitStep(float current, float target, uint16_t engageMs, uint16_t releaseMs, float dtS)
+{
+  if (target > current)
+  {
+    if (engageMs == 0)
+    {
+      return target; // instant lock-up
+    }
+    const float maxRise = 100000.0f * dtS / (float)engageMs;
+    return (target < current + maxRise) ? target : current + maxRise;
+  }
+
+  if (target < current)
+  {
+    if (releaseMs == 0)
+    {
+      return target; // instant release
+    }
+    const float maxDrop = 100000.0f * dtS / (float)releaseMs;
+    return (target > current - maxDrop) ? target : current - maxDrop;
+  }
+
+  return target;
+}
+
+uint16_t lockRampMsFromRate(float ratePerSec)
+{
+  if (ratePerSec <= 0.0f)
+  {
+    return 0; // instant
+  }
+  const float ms = 100000.0f / ratePerSec;
+  if (ms >= 1000.0f)
+  {
+    return 1000; // a slow legacy rate lands on the 1 s ceiling
+  }
+  return (uint16_t)(ms + 0.5f); // round to nearest ms
+}
+
+bool learnSpeedOk(uint16_t speedKmh)
+{
+  return speedKmh <= learnMaxSpeed;
+}
+
+EepInitAction eepromInitAction(bool newNsSeeded, bool legacyNsHasData)
+{
+  if (newNsSeeded)
+  {
+    return EEP_LOAD_EXISTING; // checked first so a seeded device never re-reads legacy data
+  }
+  if (legacyNsHasData)
+  {
+    return EEP_MIGRATE_LEGACY; // keep a prior install's settings
+  }
+  return EEP_SEED_DEFAULTS; // first ever run
+}
+
+openHaldexMode_t modeFromLastMode(uint8_t lastMode)
+{
+  switch (lastMode)
   {
   case 0:
     return MODE_STOCK;
@@ -2279,70 +1880,45 @@ openhaldex_mode_t mode_from_last_mode(uint8_t last_mode)
   }
 }
 
-// Setting the haldex generation must leave the stored drive mode untouched -
-// they are separate namespaces (generation 1/2/4/41/50/51 vs mode 0..5). The
-// generation argument is intentionally unused: it exists so the seam documents
-// exactly which write path this guards, and so a test can pass generation values
-// and assert the returned mode is unchanged. Reintroducing the old
-// `lastMode = generation` bug means editing this return, which reddens the test.
-uint8_t last_mode_after_generation_change(uint8_t current_last_mode, int generation)
+// generation is unused on purpose: the seam names the write path it guards, so
+// bringing back `lastMode = generation` means editing this return and a test fails.
+uint8_t lastModeAfterGenerationChange(uint8_t currentLastMode, int generation)
 {
   (void)generation;
-  return current_last_mode;
+  return currentLastMode;
 }
 
-// Learn-table lookup. Returns the smallest index i in 0..100 with table[i] >=
-// target - the lowest correction factor whose learned engagement meets the
-// requested lock target, matching the previous inline loop. When NO learned
-// entry meets target (more lock requested than was ever learned) we clamp to the
-// index of the MAXIMUM learned engagement, i.e. the CF that produced the most
-// lock the sweep ever actually measured - not a hardcoded 100.
-//
-// Why not 100: the table is only required to have one nonzero entry to be
-// "valid", so a light-load or interrupted sweep can top out well below 100 (e.g.
-// 25% engagement, or entries only up to CF 30 with the rest still 0). Returning
-// 100 then commands CF=100 -> value * 100 / 100 = the full frame value (full
-// bpkCeilingNm) for a target the car never learned - the stuck-at-100% field
-// symptom, and the exact inverse of the old fall-through-to-0 bug. Returning the
-// argmax commands the largest lock the sweep proved reachable and never
-// extrapolates past learned data. An all-zero table yields index 0 (zero lock,
-// safe) - table validity is enforced upstream. See the header.
-uint8_t lookup_learn_correction_factor(const uint8_t* table, uint8_t target)
+uint8_t lookupLearnCorrectionFactor(const uint8_t *table, uint8_t target)
 {
-  uint8_t max_idx = 0;
+  uint8_t maxIdx = 0;
   for (uint8_t i = 0; i <= 100; i++)
   {
     if (table[i] >= target)
     {
       return i;
     }
-    if (table[i] > table[max_idx])
+    if (table[i] > table[maxIdx])
     {
-      max_idx = i; // track highest learned engagement while scanning
+      maxIdx = i; // first CF holding the highest learned engagement so far
     }
   }
-  return max_idx;
+  return maxIdx;
 }
 
-// See OpenHaldexC6_Calculations.h for the rationale. Median-of-window + monotonic
-// clamp so a lone pump-overshoot or dropout frame cannot poison the learn table.
-uint8_t learn_reduce_samples(const uint8_t* samples, uint8_t n, uint8_t prev_recorded)
+uint8_t learnReduceSamples(const uint8_t *samples, uint8_t n, uint8_t prevRecorded)
 {
   if (n == 0 || samples == nullptr)
   {
-    return prev_recorded; // nothing sampled - hold the previous value
+    return prevRecorded; // nothing sampled: hold the previous value
   }
-
-  // Insertion sort a bounded local copy (learn windows are small, <= 32 samples).
-  // No dynamic allocation, no Arduino symbols, so this stays host-testable.
   if (n > 32)
   {
-    n = 32; // defensive cap - callers use ~8; never truncates a real learn window
+    n = 32; // defensive cap; callers use 8
   }
   uint8_t sorted[32];
-  for (uint8_t i = 0; i < n; i++)
+  for (uint8_t i = 0; i < n; i++) // insertion sort of a bounded local copy
   {
-    uint8_t v = samples[i];
+    const uint8_t v = samples[i];
     int8_t j = (int8_t)i - 1;
     while (j >= 0 && sorted[j] > v)
     {
@@ -2351,122 +1927,52 @@ uint8_t learn_reduce_samples(const uint8_t* samples, uint8_t n, uint8_t prev_rec
     }
     sorted[j + 1] = v;
   }
-
-  // Lower median: for an even count this picks the lower of the two middles, so a
-  // clean 50/50 split between a spike cluster and the true value still rejects the
-  // spike (only a strict majority of spiked frames - i.e. sustained, real - wins).
+  // Lower median: on an even 50/50 split between spikes and the true value the
+  // spike still loses; only a strict majority (a sustained reading) wins.
   const uint8_t median = sorted[(n - 1) / 2];
-
-  // Engagement can only rise with CF, so never record below the previous CF. This
-  // keeps lookup_learn_correction_factor coherent and glazes an all-zero (dropout)
-  // window back to the last good reading in one place.
-  return (median < prev_recorded) ? prev_recorded : median;
+  return (median < prevRecorded) ? prevRecorded : median;
 }
 
-// Learn-sweep finalization. See the header for the contract; kept free of
-// Arduino/FreeRTOS symbols so the native tests exercise this exact code.
-uint8_t learn_finalize(uint8_t* table, bool* valid,
-                       const uint8_t* backup, bool backup_valid,
-                       bool cancelled, bool speed_aborted, uint8_t current_step)
+uint8_t learnFinalize(uint8_t *table, bool *valid,
+                      const uint8_t *backup, bool backupValid,
+                      bool cancelled, bool speedAborted, uint8_t currentStep)
 {
-  if (cancelled || speed_aborted)
+  if (cancelled || speedAborted)
   {
-    // Interrupted sweep: restore the pre-learn calibration snapshotted by
-    // startHaldexLearn, so a cancel at CF=5 doesn't destroy a good table and
-    // silently revert the user to the default CF formula (and V3 packing).
+    // Interrupted: put back the table from before the sweep.
     memcpy(table, backup, 101);
-    *valid = backup_valid;
-    return speed_aborted ? 103 : current_step; // 103 = aborted: vehicle moving
+    *valid = backupValid;
+    return speedAborted ? 103 : currentStep; // 103 = aborted, car moving
   }
-
-  // Completed sweep: only mark valid if at least one non-zero engagement was
-  // recorded.
   bool anyNonZero = false;
   for (uint8_t i = 0; i <= 100; i++)
   {
-    if (table[i] > 0) { anyNonZero = true; break; }
+    if (table[i] > 0)
+    {
+      anyNonZero = true;
+      break;
+    }
   }
   *valid = anyNonZero;
   return anyNonZero ? 101 : 102; // 101 = complete OK, 102 = complete but no data
 }
 
-// See OpenHaldexC6_Calculations.h for the full rationale. Single shared
-// implementation of the ESP_14 BR_Vorg_*_Min launch-PWM floor so the standalone
-// frame generator (OpenHaldexC6_StandaloneCAN.cpp) and the CAN-passthrough edit
-// path (getLockData below) can never drift apart - both wrote the same block by
-// hand. floor_pct 0 yields 0 (inherited Min=0). Otherwise the floor byte is a %
-// of full command routed through get_lock_target_adjusted_value, so it gates to
-// 0 whenever lock isn't commanded (off-throttle/FWD/coast), then clamped strictly
-// below applied_torque (Max) so the Haldex keeps modulation headroom.
-uint8_t esp14_min_floor(uint8_t floor_pct, uint8_t applied_torque)
+uint8_t scaleHaldexEngagement(uint8_t raw, uint8_t inMin, uint8_t inMax)
 {
-  if (floor_pct == 0)
+  if (inMax <= inMin)
   {
-    return 0;
+    return 0; // no usable span
   }
-  const uint8_t floorByte = (uint8_t)((uint16_t)0xFE * floor_pct / 100);
-  uint8_t minFloor = get_lock_target_adjusted_value(floorByte, false);
-  if (minFloor >= applied_torque)
-  {
-    minFloor = (applied_torque > 0) ? (uint8_t)(applied_torque - 1) : 0;
-  }
-  return minFloor;
-}
-
-// See OpenHaldexC6_Calculations.h for the full rationale. The ESP_14 Max byte is
-// a PERMISSION envelope (how much operating range the Haldex may use), NOT a
-// torque request, so it must not be routed through the correction_factor that
-// translates lock_target into an engagement byte - that collapsed the ceiling to
-// ~60% and capped PWM. Declare the full 0xFE range scaled only by the RAW
-// commanded lock fraction: full command -> full range, partial command -> partial
-// range. Gated to 0 by the caller-supplied lock_active. (uint16 product 0xFE*100
-// = 25400 stays clear of overflow.)
-uint8_t esp14_range_max(uint8_t frac_pct, bool lock_active)
-{
-  if (!lock_active)
-  {
-    return 0;
-  }
-  if (frac_pct >= 100)
-  {
-    return 0xFE; // full command -> full declared range (the launch-authority lever)
-  }
-  return (uint8_t)((uint16_t)0xFE * frac_pct / 100);
-}
-
-// Scale a received Haldex engagement byte into a 0..100 percentage.
-// Pure integer math, no Arduino symbols, so it compiles and tests on host and
-// the wire result for valid in-window frames is byte-identical to the previous
-// Arduino map(raw, in_min, in_max, 0, 100) call. Unlike map(), this never
-// extrapolates: a raw byte below in_min or above in_max is clamped first, so the
-// uint8_t result can never wrap (e.g. -1 -> 255) or exceed 100.
-uint8_t scale_haldex_engagement(uint8_t raw, uint8_t in_min, uint8_t in_max)
-{
-  // Defensive: a non-positive input span has no meaningful scale; fail to 0
-  // rather than divide by zero or by a negative span.
-  if (in_max <= in_min)
-  {
-    return 0;
-  }
-
-  // Clamp into [in_min, in_max] BEFORE scaling so we interpolate, never
-  // extrapolate. Below-window -> in_min (0%), above-window -> in_max (100%).
   int value = raw;
-  if (value < in_min)
+  if (value < inMin)
   {
-    value = in_min;
+    value = inMin;
   }
-  else if (value > in_max)
+  else if (value > inMax)
   {
-    value = in_max;
+    value = inMax;
   }
-
-  // Same arithmetic as Arduino map() with out_min=0, out_max=100. int math keeps
-  // the (value - in_min) * 100 product (max 25000) well clear of any overflow.
-  int scaled = (value - (int)in_min) * 100 / ((int)in_max - (int)in_min);
-
-  // The clamp above already bounds scaled to 0..100; constrain again so the
-  // post-condition (0..100, no wrap) holds by construction.
+  int scaled = (value - (int)inMin) * 100 / ((int)inMax - (int)inMin);
   if (scaled < 0)
   {
     scaled = 0;
@@ -2478,22 +1984,14 @@ uint8_t scale_haldex_engagement(uint8_t raw, uint8_t in_min, uint8_t in_max)
   return (uint8_t)scaled;
 }
 
-// Auth policy. The WiFi AP password is the single auth boundary. Pure pointer
-// logic, no Arduino/NVS symbols, so it compiles under env:native and the
-// provisioning/injection decision lives in one reviewable, host-tested place.
-// See include/OpenHaldexC6_Calculations.h.
-bool wifi_password_provisioned(const char* ap_pw)
+bool wifiPasswordProvisioned(const char *apPw)
 {
-  // A WPA2 AP password must be >= 8 chars. Anything shorter (including "" / NULL)
-  // leaves the AP open, so the device is treated as unprovisioned and the
-  // dashboard forces the first-run password page. Count without <cstring> so the
-  // predicate stays dependency-free under env:native.
-  if (ap_pw == nullptr)
+  if (apPw == nullptr)
   {
     return false;
   }
   size_t n = 0;
-  while (ap_pw[n] != '\0')
+  while (apPw[n] != '\0')
   {
     if (++n >= 8)
     {
@@ -2503,23 +2001,14 @@ bool wifi_password_provisioned(const char* ap_pw)
   return false;
 }
 
-// See include/OpenHaldexC6_Calculations.h for the full rationale. Matches the
-// request path (up to any '?' query string, case-insensitively) against the
-// well-known phone-OS connectivity-probe URLs. Kept dependency-free of Arduino
-// so the URL set is host-tested; std::strncasecmp-free by hand-rolling the
-// compare so it builds identically under env:native.
-bool is_captive_probe(const char* path)
+bool isCaptiveProbe(const char *path)
 {
   if (path == nullptr)
   {
     return false;
   }
-
-  // The exact request paths each OS hits to decide "is there internet here?".
-  // Android: /generate_204 and /gen_204 (various Google/vendor probe hosts).
-  // Apple:   /hotspot-detect.html and the /library/test/success.html variant.
-  // Windows: /ncsi.txt and /connecttest.txt (NCSI).
-  // Firefox: /canonical.html; some builds also request /success.txt.
+  // Android generate_204 / gen_204, Apple hotspot-detect and its library
+  // variant, Windows NCSI, Firefox canonical and success.txt.
   static const char *const kProbes[] = {
       "/generate_204",
       "/gen_204",
@@ -2530,7 +2019,6 @@ bool is_captive_probe(const char* path)
       "/success.txt",
       "/canonical.html",
   };
-
   for (const char *probe : kProbes)
   {
     size_t i = 0;
@@ -2538,10 +2026,9 @@ bool is_captive_probe(const char* path)
     for (; probe[i] != '\0'; ++i)
     {
       char c = path[i];
-      // Lower-case the path char (ASCII); probe entries are already lower-case.
       if (c >= 'A' && c <= 'Z')
       {
-        c = (char)(c + ('a' - 'A'));
+        c = (char)(c + ('a' - 'A')); // probes are lower case
       }
       if (c != probe[i])
       {
@@ -2549,8 +2036,7 @@ bool is_captive_probe(const char* path)
         break;
       }
     }
-    // A match requires the path to end here or continue only with a query string,
-    // so "/generate_204extra" does not match but "/generate_204?foo" does.
+    // The path must end here or go on only with a query string.
     if (match && (path[i] == '\0' || path[i] == '?'))
     {
       return true;
@@ -2559,107 +2045,63 @@ bool is_captive_probe(const char* path)
   return false;
 }
 
-// Pure bus-health predicate: any failure bit set means a fault.
-// Plain arithmetic, no TWAI symbols, so it runs in the native test suite.
-bool can_alerts_indicate_failure(uint32_t alerts, uint32_t failure_mask)
+bool canAlertsIndicateFailure(uint32_t alerts, uint32_t failureMask)
 {
-  return (alerts & failure_mask) != 0;
+  return (alerts & failureMask) != 0;
 }
 
-// Pure bus-recovery predicate: true when a recovered bit is set, meaning a bus
-// that went off has finished recovery and can be restarted with twai_start_v2.
-// Plain arithmetic, no TWAI symbols, so it runs on host.
-bool can_alerts_indicate_recovered(uint32_t alerts, uint32_t recovered_mask)
+bool canAlertsIndicateRecovered(uint32_t alerts, uint32_t recoveredMask)
 {
-  return (alerts & recovered_mask) != 0;
+  return (alerts & recoveredMask) != 0;
 }
 
-// Pure external-diagnostic-tool predicates - see the header for the rationale.
-// is_external_diag_request_id matches the reserved ISO/VAG tester request ids;
-// our own polling transmits on Bus 1, so any of these inbound on Bus 0 is a
-// foreign scan tool. No TWAI symbols, so both run in the native suite.
-bool is_external_diag_request_id(uint32_t can_id)
+bool isExternalDiagRequestId(uint32_t canId)
 {
-  return can_id == 0x7DFu || (can_id >= 0x700u && can_id <= 0x71Fu);
+  return canId == 0x7DFu || (canId >= 0x700u && canId <= 0x71Fu);
 }
 
-// Reserve 0 as the "never seen" sentinel: millis() returns 0 at boot and every
-// rollover, so map only that single tick to 1 (<=1 ms error) before storing.
-uint32_t external_diag_stamp(uint32_t now_ms)
+uint32_t externalDiagStamp(uint32_t nowMs)
 {
-  return now_ms == 0u ? 1u : now_ms;
+  return nowMs == 0u ? 1u : nowMs;
 }
 
-// True while a tester was seen within timeout_ms. last_seen_ms == 0 means never
-// seen (never written as a real stamp - see external_diag_stamp). (uint32_t)(now
-// - last) is wrap-safe, so a millis() rollover during the window still reports
-// the correct elapsed time.
-bool external_diag_active(uint32_t last_seen_ms, uint32_t now_ms, uint32_t timeout_ms)
+bool externalDiagActive(uint32_t lastSeenMs, uint32_t nowMs, uint32_t timeoutMs)
 {
-  return last_seen_ms != 0 && (uint32_t)(now_ms - last_seen_ms) < timeout_ms;
+  return lastSeenMs != 0 && (uint32_t)(nowMs - lastSeenMs) < timeoutMs;
 }
 
-// HTTP request-body buffer ownership. Pure <cstdlib>/<cstring> logic,
-// no Arduino/Async symbols, so the malloc-owned single-block contract is pinned
-// by the env:native suite. See include/OpenHaldexC6_Calculations.h.
-char* http_body_alloc(size_t total)
+char *httpBodyAlloc(size_t total)
 {
-  // A zero-length body has no buffer to own; return nullptr so the caller falls
-  // through to its empty-body path instead of holding a 1-byte allocation.
-  if (total == 0)
+  if (total == 0 || total == SIZE_MAX)
   {
-    return nullptr;
+    return nullptr; // empty body, or total + 1 would wrap to 0
   }
-
-  // Guard against total + 1 wrapping to zero (SIZE_MAX edge case from a
-  // request-controlled Content-Length). malloc(0) returns a valid pointer on ESP32
-  // but the NUL-write at index `total` would write past the allocation.
-  if (total == SIZE_MAX)
-  {
-    return nullptr;
-  }
-
-  // One block of total + 1 bytes: the body plus a trailing NUL slot at index
-  // `total`. A single malloc means ESPAsyncWebServer's free(_tempObject) matches
-  // exactly and an aborted POST releases the whole thing in one call.
-  char* buf = (char*)malloc(total + 1);
+  // One block: the body plus a NUL slot at `total`, so the server's plain
+  // free(_tempObject) releases all of it.
+  char *buf = (char *)malloc(total + 1);
   if (buf == nullptr)
   {
-    return nullptr; // allocation failed; caller treats as empty body
+    return nullptr;
   }
-
-  // Zero-fill so the NUL terminator at `total` (and any not-yet-written gap) is
-  // already in place before chunks arrive.
   memset(buf, 0, total + 1);
   return buf;
 }
 
-void http_body_write_chunk(char* buf, const uint8_t* data, size_t len, size_t index, size_t total)
+void httpBodyWriteChunk(char *buf, const uint8_t *data, size_t len, size_t index, size_t total)
 {
-  // Refuse every malformed call: no buffer, no source, a zero-length chunk, or
-  // an offset already at/after the terminator. Each is a no-op, never a write.
   if (buf == nullptr || data == nullptr || len == 0 || index >= total)
   {
     return;
   }
-
-  // Truncate a chunk that would run past `total` so the NUL guard at index
-  // `total` is never overwritten and we never write outside the allocation.
-  size_t writable = total - index;
+  const size_t writable = total - index;
   if (len > writable)
   {
-    len = writable;
+    len = writable; // never write over the NUL at `total`
   }
-
   memcpy(buf + index, data, len);
 }
 
-// ---- Gen5 (MQB) Haldex UDS live data ----------------------------------------
-// Wire format and scaling recovered from the upstream V8.00.2 binary and
-// confirmed against the author's V8.00.2 source. Pure byte/float arithmetic, no
-// TWAI/Arduino symbols, so the decode that feeds the dashboard values is pinned
-// on the host (test/test_uds). See include/OpenHaldexC6_Calculations.h.
-int uds_parse_sf_rdbi(const uint8_t *data, uint8_t dlc, uint16_t did, uint8_t *out, uint8_t out_cap)
+int udsParseSfRdbi(const uint8_t *data, uint8_t dlc, uint16_t did, uint8_t *out, uint8_t outCap)
 {
   if (data == nullptr || out == nullptr)
   {
@@ -2669,7 +2111,7 @@ int uds_parse_sf_rdbi(const uint8_t *data, uint8_t dlc, uint16_t did, uint8_t *o
   {
     return -1; // no PCI byte, or not an ISO-TP single frame
   }
-  const uint8_t sfLen = data[0] & 0x0F; // declared single-frame payload length
+  const uint8_t sfLen = data[0] & 0x0F;
   if (sfLen < 3 || sfLen > 7)
   {
     return -1; // must at least carry 62 <DID_hi> <DID_lo>
@@ -2684,43 +2126,42 @@ int uds_parse_sf_rdbi(const uint8_t *data, uint8_t dlc, uint16_t did, uint8_t *o
   }
   if (data[2] != (uint8_t)(did >> 8) || data[3] != (uint8_t)(did & 0xFF))
   {
-    return -1; // response to a different DID
+    return -1; // a different DID
   }
   const uint8_t payloadLen = sfLen - 3;
-  if (payloadLen > out_cap)
+  if (payloadLen > outCap)
   {
-    return -1; // caller's buffer too small - no partial copy
+    return -1; // no partial copy
   }
   memcpy(out, &data[4], payloadLen);
   return payloadLen;
 }
 
-bool uds_temp_plausible(float degC)
+bool udsTempPlausible(float degC)
 {
   return degC >= -40.0f && degC <= 150.0f;
 }
 
-bool uds_scale_mqb_did(uint16_t did, const uint8_t *payload, uint8_t len, float &out)
+// Scalings match udsDecodeDID (UDS.cpp, V11.00.10 firmware trace).
+bool udsScaleMqbDid(uint16_t did, const uint8_t *payload, uint8_t len, float &out)
 {
   if (payload == nullptr)
   {
     return false;
   }
-
   switch (did)
   {
-  case 0x0286: // terminal voltage, V
+  case 0x0286: // terminal voltage: 1 byte x 0.1 V
     if (len < 1) return false;
     out = payload[0] * 0.1f;
     return true;
 
-  case 0x028D: // module temperature, degC
+  case 0x028D: // control-unit temperature sensor 1: byte 0 - 55 degC
     if (len < 1) return false;
     out = (float)payload[0] - 55.0f;
     return true;
 
-  case 0x2BF1: // clutch temperature, degC
-  case 0x2BE4: // cooling fin temperature, degC
+  case 0x2BF1: // control-unit temperature sensor 2 (VCDS "clutch"): LE16, (raw - 22767) / 100 degC
   {
     if (len < 2) return false;
     const uint16_t raw = (uint16_t)(((uint16_t)payload[1] << 8) | payload[0]);
@@ -2728,34 +2169,40 @@ bool uds_scale_mqb_did(uint16_t did, const uint8_t *payload, uint8_t len, float 
     return true;
   }
 
-  case 0x2BE6: // clutch pump current, A
+  case 0x2BE4: // cooling fin temperature (thermal model): LE16, (raw - 22757) / 100 degC
   {
-    // Big-endian on the wire, unlike the little-endian temperature DIDs -
-    // confirmed against the upstream V8.00.2 source (its poller reads
-    // data[4]<<8 | data[5] for this DID).
-    if (len < 2) return false;
-    const uint16_t raw = (uint16_t)(((uint16_t)payload[0] << 8) | payload[1]);
-    out = raw * 0.001f;
-    return true;
-  }
-
-  case 0x2BE9: // clutch pump voltage, V
-  {
-    // Little-endian, x 0.1 V (same scale as terminal voltage). Upstream 9.00.6
-    // bench check: pump at 61 % PWM on 13.4 V reads raw 80/81 -> 8.0 V. The old
-    // big-endian x 0.001 read showed an impossible 20.5 V.
     if (len < 2) return false;
     const uint16_t raw = (uint16_t)(((uint16_t)payload[1] << 8) | payload[0]);
-    out = raw * 0.1f;
+    out = ((float)raw - 22757.0f) / 100.0f;
     return true;
   }
 
-  case 0x2BE7: // clutch PWM duty, %, raw byte
+  case 0x2BE6: // pump motor current: BE16 mA plus a fixed 5 the firmware adds
+  {
+    if (len < 2) return false;
+    const uint16_t raw = (uint16_t)(((uint16_t)payload[0] << 8) | payload[1]);
+    out = (raw > 5 ? raw - 5 : 0) * 0.001f;
+    return true;
+  }
+
+  case 0x2BE9: // pump motor voltage (calculated): ONE byte x 0.1 V, the second byte is never written
+    if (len < 1) return false;
+    out = (float)payload[0] * 0.1f;
+    return true;
+
+  case 0x2BE7: // pump PWM duty: raw %
     if (len < 1) return false;
     out = payload[0];
     return true;
 
+  case 0x2BF0: // axle speed difference: BE16 x 0.1 km/h (0CQ / 0AY only)
+  {
+    if (len < 2) return false;
+    out = (float)(((uint16_t)payload[0] << 8) | payload[1]) * 0.1f;
+    return true;
+  }
+
   default:
-    return false; // unknown DID - caller ignores the frame
+    return false; // unknown DID (0x2BF3 scale depends on the generation - see UDS.cpp)
   }
 }

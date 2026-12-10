@@ -14,10 +14,10 @@ extern "C" {
 #define OTA_DEBUG(...)
 #endif
 
+// ---- Defines -------------------------------------------------------------------
 
-// ============================================================================
-// SAFETY-CRITICAL: Configuration
-// ============================================================================
+// No OTA password: access to every route is decided by the web access gate
+// (OpenHaldexC6_Access.cpp), the same for /ota/* as for /api/*.
 
 // OTA partition labels (must match partition table)
 #define OTA_PARTITION_LABEL_0 "ota_0"
@@ -25,6 +25,10 @@ extern "C" {
 
 // Safety check timeout (ms) - how long to wait for safety conditions
 #define OTA_SAFETY_CHECK_TIMEOUT_MS 5000
+#define OTA_CONFIRM_UPTIME_MS 60000UL // confirm after 60s of uptime even if no client connected
+#define OTA_WEB_ACTIVE_WINDOW_MS 30000UL
+
+// ---- Statics -------------------------------------------------------------------
 
 // ============================================================================
 // SAFETY-CRITICAL: State Variables
@@ -45,22 +49,33 @@ static bool firmwareConfirmed = false;
 // device has proven itself (web UI reachable, or a clean uptime window).
 static bool rollbackPending = false;
 static bool webServedOk = false;
-#define OTA_CONFIRM_UPTIME_MS 60000UL // confirm after 60s of uptime even if no client connected
 
 // Last time any polled UI endpoint was hit (see otaWebClientActive). The
 // dashboard polls every 500 ms and the OTA page every 3 s, so 30 s of silence
 // means the browser really has gone away, not just paused between polls.
 static volatile uint32_t lastWebActivityMs = 0;
-#define OTA_WEB_ACTIVE_WINDOW_MS 30000UL
+// ---- Upload results ----
+struct OtaResult {
+  bool set = false;
+  int code = 0;
+  String msg;
+};
+static OtaResult fwResult, fsResult;
+static bool fwRebootPending = false;
+// ---- Firmware / merged upload state (Edge single-file OTA) ----
+static otaUploadKind_t fwKind = OTA_KIND_INVALID;
+static bool fwStarted = false;       // esp_ota_begin done, handle open
+static bool mergedFsTouched = false; // merged upload: filesystem partition has been written to
+static size_t mergedAppSrcStart = 0, mergedAppSrcEnd = 0; // where the app / fs segments sit in the uploaded file
+static size_t mergedFsSrcStart = 0, mergedFsSrcEnd = 0;
+static size_t fsErasedUpTo = 0; // merged upload: erase high-water mark, sector aligned
+#define FS_OTA_SECTOR_SIZE 4096
+// ---- Filesystem (LittleFS) Update Handler - writes littlefs.bin to the "spi ----
+static size_t fsBytesReceived = 0;
+static uint8_t fsHeadRx[32]; // first bytes as received - compared with the flash read-back on failure
+static size_t fsHeadRxLen = 0;
 
-void otaNoteWebActivity() {
-  lastWebActivityMs = millis();
-}
-
-bool otaWebClientActive() {
-  if (otaUpdateInProgress) return true;
-  return lastWebActivityMs != 0 && (millis() - lastWebActivityMs) < OTA_WEB_ACTIVE_WINDOW_MS;
-}
+// ---- Small helpers -------------------------------------------------------------
 
 // No integrity hash on the upload stream: the chip validates a firmware
 // image itself (esp_ota_end) and a filesystem image is validated by mounting
@@ -75,7 +90,7 @@ static String partitionSha256(const esp_partition_t *p, size_t len) {
   mbedtls_sha256_context ctx;
   mbedtls_sha256_init(&ctx);
   mbedtls_sha256_starts(&ctx, 0);
-  static uint8_t buf[1024];
+  uint8_t buf[256]; // V11.00.8: local, not a 1 KB static held for the whole run by a diagnostics-only call
   for (size_t off = 0; off < len; off += sizeof(buf)) {
     size_t n = min(sizeof(buf), len - off);
     if (esp_partition_read(p, off, buf, n) != ESP_OK) { mbedtls_sha256_free(&ctx); return ""; }
@@ -104,23 +119,7 @@ static String readFsVersion() {
   if (q1 < 0 || q2 < 0) return "--";
   return body.substring(q1 + 1, q2);
 }
-
-// ============================================================================
-// Web UI filesystem guards
-// ============================================================================
-// LittleFS is built with CONFIG_LITTLEFS_ASSERTS=y, and the panic handler
-// reboots. Feed lfs a partition that is half one image and half another (a
-// filesystem OTA that stopped part-way, or was rejected after the partition
-// had already been rewritten) and it can trip an assert while walking the
-// directory tree - at boot, every boot: a boot loop with no web server to
-// recover from. So:
-//   - the partition is only ever handed to lfs after a look at the superblock
-//     pair (the "littlefs" magic and a geometry that fits this partition);
-//   - a filesystem upload that fails for any reason erases that superblock
-//     pair, so what's left can never be mistaken for a filesystem;
-//   - the web server always starts; with no usable filesystem "/" serves a
-//     built-in recovery page (see setupWebServer) with the two upload forms.
-// ============================================================================
+// ---- Web UI filesystem guards ----
 static const esp_partition_t *fsPartition() {
   return esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, NULL);
 }
@@ -152,6 +151,121 @@ static bool fsSuperblockLooksValid(const esp_partition_t *p) {
   return false;
 }
 
+// A web UI file counts as present plain or gzipped: the build packs the UI as
+// "<file>.gz" (tools/gzip_webui.py) and the web server serves either form.
+static bool fsHasUiFile(const char *path) {
+  return LittleFS.exists(path) || LittleFS.exists(String(path) + ".gz");
+}
+
+// The UI script. Edge images store it as "ui.js.gz" with a tiny plain "app.js"
+// stub that only exists so Edge v9.01 firmware keeps the image during an OTA
+// (tools/gzip_webui.py). Older images (Edge v9.01, upstream) carry the real
+// "app.js", plain or gzipped. A plain app.js no bigger than a stub is not a UI.
+static const size_t UI_STUB_MAX_BYTES = 1024;
+static bool fsHasUiScript() {
+  if (fsHasUiFile("/ui.js") || LittleFS.exists("/app.js.gz")) return true;
+  File f = LittleFS.open("/app.js", "r");
+  if (!f) return false;
+  const size_t n = f.size();
+  f.close();
+  return n > UI_STUB_MAX_BYTES;
+}
+
+static void otaSetResult(OtaResult &r, int code, const String &msg) {
+  if (r.set) return;
+  r.set = true;
+  r.code = code;
+  r.msg = msg;
+  OTA_DEBUG("[OTA] result %d: %s", code, msg.c_str());
+}
+
+static void otaSendResult(AsyncWebServerRequest *request, OtaResult &r, const char *noFileMsg) {
+  if (!r.set) { r.code = 400; r.msg = noFileMsg; }
+  request->send(r.code, "text/plain", r.msg);
+  r.set = false;
+}
+
+// The UI sends the file size as ?size=. An image bigger than the target
+// partition is refused before anything is erased: since the BLE release moved
+// to bigger app slots / a smaller LittleFS, old-layout images (e.g. a 0xB0000
+// littlefs.bin) and new firmware on an old-layout device are both possible.
+static bool otaImageTooBig(AsyncWebServerRequest *request, const esp_partition_t *p, size_t *size) {
+  *size = 0;
+  if (!p || !request->hasParam("size")) return false;
+  *size = (size_t)strtoul(request->getParam("size")->value().c_str(), nullptr, 10);
+  return *size > p->size;
+}
+
+// Runs after the body: send the outcome, then reboot if a firmware image was
+// just installed. A bare littlefs.bin sent to /ota/update was answered through
+// handleFSUpdate: that outcome is sent and nothing reboots.
+static void finishFirmwareRequest(AsyncWebServerRequest *request) {
+  if (fwKind == OTA_KIND_FS) {
+    fwKind = OTA_KIND_INVALID;
+    otaSendResult(request, fsResult, "No file received - pick littlefs.bin first.");
+    return;
+  }
+  if (fwRebootPending && !isSystemSafeForOTA()) {
+    // Installed and set as the boot image, but not safe to restart right now
+    // (e.g. the car started moving during the upload): it takes over at the
+    // next power-on instead.
+    fwRebootPending = false;
+    otaUpdateInProgress = false;
+    fwResult.set = false;
+    otaSetResult(fwResult, 200, "Firmware installed, but the car is not in a safe state to restart now. It will start at the next power-on.");
+  }
+  otaSendResult(request, fwResult, "No file received - pick firmware.bin first.");
+  fwKind = OTA_KIND_INVALID;
+  if (!fwRebootPending) return;
+  delay(1000); // let the response leave
+  for (int i = 0; i <= 8; i++) {
+    strip.setLedColorData(ledChannel, ledBrightness / 2, ledBrightness / 2, ledBrightness / 2);
+    strip.show();
+    delay(50);
+    strip.setLedColorData(ledChannel, 0, 0, 0);
+    strip.show();
+    delay(50);
+  }
+  ESP.restart();
+}
+
+// `wipe` = false only when nothing has been written yet (the old image is
+// intact, so put it back rather than erase it).
+static void fsUpdateFail(int code, const String &msg, bool wipe = true) {
+  Update.abort();
+  if (wipe) fsInvalidate(); else fsMountSafe();
+  otaUpdateInProgress = false;
+  otaSetResult(fsResult, code, msg);
+}
+
+//static AsyncWebServer *otaServer = nullptr;
+
+void otaNoteWebActivity() {
+  lastWebActivityMs = millis();
+}
+
+bool otaWebClientActive() {
+  if (otaUpdateInProgress) return true;
+  return lastWebActivityMs != 0 && (millis() - lastWebActivityMs) < OTA_WEB_ACTIVE_WINDOW_MS;
+}
+
+// ============================================================================
+// Web UI filesystem guards
+// ============================================================================
+// LittleFS is built with CONFIG_LITTLEFS_ASSERTS=y, and the panic handler
+// reboots. Feed lfs a partition that is half one image and half another (a
+// filesystem OTA that stopped part-way, or was rejected after the partition
+// had already been rewritten) and it can trip an assert while walking the
+// directory tree - at boot, every boot: a boot loop with no web server to
+// recover from. So:
+//   - the partition is only ever handed to lfs after a look at the superblock
+//     pair (the "littlefs" magic and a geometry that fits this partition);
+//   - a filesystem upload that fails for any reason erases that superblock
+//     pair, so what's left can never be mistaken for a filesystem;
+//   - the web server always starts; with no usable filesystem "/" serves a
+//     built-in recovery page (see setupWebServer) with the two upload forms.
+// ============================================================================
+
 bool fsMountSafe() {
   const esp_partition_t *p = fsPartition();
   if (!p) {
@@ -164,9 +278,9 @@ bool fsMountSafe() {
     return false;
   }
   bool ok = LittleFS.begin(false);
-  OTA_DEBUG("[FS] LittleFS.begin -> %s; index.html %s, app.js %s, version.json %s", ok ? "mounted" : "FAILED",
-        ok && LittleFS.exists("/index.html") ? "present" : "missing",
-        ok && LittleFS.exists("/app.js") ? "present" : "missing",
+  OTA_DEBUG("[FS] LittleFS.begin -> %s; index.html %s, UI script %s, version.json %s", ok ? "mounted" : "FAILED",
+        ok && fsHasUiFile("/index.html") ? "present" : "missing",
+        ok && fsHasUiScript() ? "present" : "missing",
         ok && LittleFS.exists("/version.json") ? "present" : "missing");
   return ok;
 }
@@ -176,7 +290,7 @@ bool fsMounted() {
 }
 
 bool fsUiAvailable() {
-  return fsMounted() && LittleFS.exists("/index.html") && LittleFS.exists("/app.js");
+  return fsMounted() && fsHasUiFile("/index.html") && fsHasUiScript();
 }
 
 void fsInvalidate() {
@@ -222,9 +336,9 @@ bool isSystemSafeForOTA(bool allowEnforce) {
   // VEHICLE MODE: CAN detected -> enforce safety
 
   // SAFETY CHECK 1: Vehicle MUST be stationary
-  if (received_vehicle_speed > 0) {
+  if (receivedVehicleSpeed > 0) {
 #if enableDebug || detailedDebugWiFi
-    DEBUG("[OTA SAFETY] Vehicle moving: %d kmh - OTA BLOCKED", received_vehicle_speed);
+    DEBUG("[OTA SAFETY] Vehicle moving: %d kmh - OTA BLOCKED", receivedVehicleSpeed);
 #endif
     return false;
   }
@@ -238,23 +352,21 @@ bool isSystemSafeForOTA(bool allowEnforce) {
   }
 
   // SAFETY CHECK 3: Outputs safe
-  // If controller is disabled, we're safe. Otherwise, either force STOCK
-  // (real update about to start) or report not-safe without touching mode
-  // (a status probe - the mode is left exactly as the user set it).
-  if (!disableController) {
-    if (state.mode != MODE_STOCK) {
-      if (!allowEnforce) {
-        return false;
-      }
+  // The update itself switches to STOCK (no forced lock) before anything is
+  // written, so the mode is never a reason to refuse. V11.00.12: the status probe
+  // (allowEnforce false) used to report "not safe" for any mode but Stock - and
+  // standalone never sits in Stock - so the page refused updates in FWD on the
+  // bench. The probe now leaves the mode alone and says yes; the real update
+  // still switches to Stock.
+  if (!disableController && state.mode != MODE_STOCK && allowEnforce) {
 #if enableDebug || detailedDebugWiFi
-      DEBUG("[OTA SAFETY] Controller active in non-stock mode - auto-switching to STOCK for OTA safety");
+    DEBUG("[OTA SAFETY] Controller active in non-stock mode - auto-switching to STOCK for OTA safety");
 #endif
-      state.mode = MODE_STOCK;
-    }
+    state.mode = MODE_STOCK;
   }
 
   // SAFETY CHECK 4: No active Haldex faults (temp protection)
-  if (received_temp_protection) {
+  if (receivedTempProtection) {
 #if enableDebug || detailedDebugWiFi
     DEBUG("[OTA SAFETY] Haldex temperature protection active - OTA BLOCKED");
 #endif
@@ -274,15 +386,15 @@ bool isSystemSafeForOTA(bool allowEnforce) {
 // Call this early in setup() to check if we booted from a new OTA partition
 // ============================================================================
 bool needsFirmwareConfirmation() {
-  esp_ota_img_states_t ota_state;
-  esp_err_t err = esp_ota_get_state_partition(esp_ota_get_running_partition(), &ota_state);
+  esp_ota_img_states_t otaState;
+  esp_err_t err = esp_ota_get_state_partition(esp_ota_get_running_partition(), &otaState);
 
   if (err != ESP_OK) {
     return false;
   }
 
   // If state is ESP_OTA_IMG_PENDING_VERIFY, firmware needs confirmation
-  return (ota_state == ESP_OTA_IMG_PENDING_VERIFY);
+  return (otaState == ESP_OTA_IMG_PENDING_VERIFY);
 }
 
 // ============================================================================
@@ -297,38 +409,6 @@ bool needsFirmwareConfirmation() {
 // recorded here and sent by the request handler once the body has ended;
 // the first outcome recorded wins, later chunks are just drained.
 // ============================================================================
-struct OtaResult {
-  bool set = false;
-  int code = 0;
-  String msg;
-};
-static OtaResult fwResult, fsResult;
-static bool fwRebootPending = false;
-
-static void otaSetResult(OtaResult &r, int code, const String &msg) {
-  if (r.set) return;
-  r.set = true;
-  r.code = code;
-  r.msg = msg;
-  OTA_DEBUG("[OTA] result %d: %s", code, msg.c_str());
-}
-
-static void otaSendResult(AsyncWebServerRequest *request, OtaResult &r, const char *noFileMsg) {
-  if (!r.set) { r.code = 400; r.msg = noFileMsg; }
-  request->send(r.code, "text/plain", r.msg);
-  r.set = false;
-}
-
-// The UI sends the file size as ?size=. An image bigger than the target
-// partition is refused before anything is erased: since the BLE release moved
-// to bigger app slots / a smaller LittleFS, old-layout images (e.g. a 0xB0000
-// littlefs.bin) and new firmware on an old-layout device are both possible.
-static bool otaImageTooBig(AsyncWebServerRequest *request, const esp_partition_t *p, size_t *size) {
-  *size = 0;
-  if (!p || !request->hasParam("size")) return false;
-  *size = (size_t)strtoul(request->getParam("size")->value().c_str(), nullptr, 10);
-  return *size > p->size;
-}
 
 // ============================================================================
 // OTA Update Handler - SAFETY-CRITICAL: Blocks unsafe updates
@@ -345,13 +425,6 @@ static bool otaImageTooBig(AsyncWebServerRequest *request, const esp_partition_t
 // The two-step UI flow (/ota/update/fs, then /ota/update with firmware.bin)
 // uses the same handlers. The field name of the upload does not matter.
 // ============================================================================
-static ota_upload_kind_t fwKind = OTA_KIND_INVALID;
-static bool fwStarted = false;       // esp_ota_begin done, handle open
-static bool mergedFsTouched = false; // merged upload: filesystem partition has been written to
-static size_t mergedAppSrcStart = 0, mergedAppSrcEnd = 0; // where the app / fs segments sit in the uploaded file
-static size_t mergedFsSrcStart = 0, mergedFsSrcEnd = 0;
-static size_t fsErasedUpTo = 0; // merged upload: erase high-water mark, sector aligned
-#define FS_OTA_SECTOR_SIZE 4096
 
 // Give up on an in-flight firmware/merged upload. Closes the OTA handle and,
 // if the filesystem partition was already rewritten, wipes its superblock so
@@ -386,9 +459,12 @@ void handleOTAUpdate(AsyncWebServerRequest *request, String filename, size_t ind
   if (fwKind == OTA_KIND_FS) { handleFSUpdate(request, filename, index, data, len, final); return; }
   if (fwResult.set) return; // outcome already decided - drain the rest of the body
 
-  // SAFETY CHECK: Block update if system is not safe
-  if (!isSystemSafeForOTA()) {
-    fwUploadFail(403, "OTA BLOCKED: System not in safe state. Vehicle must be stationary, CAN initialized, outputs safe, no faults.");
+  // SAFETY CHECK at the start only. Writing the inactive slot changes nothing
+  // the car sees; what matters is the reboot at the end, which is gated again
+  // in finishFirmwareRequest(). Re-checking every chunk meant one flicker of a
+  // CAN-derived flag in the car aborted a good upload.
+  if (index == 0 && !isSystemSafeForOTA()) {
+    otaSetResult(fwResult, 403, "OTA BLOCKED: System not in safe state. Vehicle must be stationary, CAN initialized, outputs safe, no faults.");
     return;
   }
 
@@ -405,7 +481,7 @@ void handleOTAUpdate(AsyncWebServerRequest *request, String filename, size_t ind
     size_t imgSize = 0;
     if (request->hasParam("size")) imgSize = (size_t)strtoul(request->getParam("size")->value().c_str(), nullptr, 10);
     if (imgSize == 0) imgSize = request->contentLength();
-    fwKind = ota_classify_upload(data, len, imgSize, otaPartition->size, fsp ? fsp->address : SIZE_MAX);
+    fwKind = otaClassifyUpload(data, len, imgSize, otaPartition->size, fsp ? fsp->address : SIZE_MAX);
 
     if (fwKind == OTA_KIND_FS) {
       handleFSUpdate(request, filename, index, data, len, final);
@@ -472,14 +548,14 @@ void handleOTAUpdate(AsyncWebServerRequest *request, String filename, size_t ind
     // App segment -> spare app slot. Chunks arrive in file order so the bytes
     // reach esp_ota_write sequentially; the 0xFF pad between the image and the
     // slot end is harmless and esp_ota_end validates the image proper.
-    n = ota_region_overlap(index, len, mergedAppSrcStart, mergedAppSrcEnd, &srcOff, &dstOff);
+    n = otaRegionOverlap(index, len, mergedAppSrcStart, mergedAppSrcEnd, &srcOff, &dstOff);
     if (n > 0 && esp_ota_write(otaHandle, data + srcOff, n) != ESP_OK) {
       fwUploadFail(500, "OTA ERROR: Write failed");
       return;
     }
     // Filesystem segment -> filesystem partition. Unmount on first touch: the
     // web UI is served from this partition and it is rewritten in place.
-    n = ota_region_overlap(index, len, mergedFsSrcStart, mergedFsSrcEnd, &srcOff, &dstOff);
+    n = otaRegionOverlap(index, len, mergedFsSrcStart, mergedFsSrcEnd, &srcOff, &dstOff);
     if (n > 0) {
       const esp_partition_t *fsp = fsPartition();
       if (!mergedFsTouched) {
@@ -542,30 +618,6 @@ void handleOTAUpdate(AsyncWebServerRequest *request, String filename, size_t ind
   }
 }
 
-// Runs after the body: send the outcome, then reboot if a firmware image was
-// just installed. A bare littlefs.bin answered through handleFSUpdate: that
-// outcome is sent and nothing reboots.
-static void finishFirmwareRequest(AsyncWebServerRequest *request) {
-  if (fwKind == OTA_KIND_FS) {
-    fwKind = OTA_KIND_INVALID;
-    otaSendResult(request, fsResult, "No file received - pick littlefs.bin first.");
-    return;
-  }
-  otaSendResult(request, fwResult, "No file received - pick firmware.bin first.");
-  fwKind = OTA_KIND_INVALID;
-  if (!fwRebootPending) return;
-  delay(1000); // let the response leave
-  for (int i = 0; i <= 8; i++) {
-    strip.setLedColorData(led_channel, ledBrightness / 2, ledBrightness / 2, ledBrightness / 2);
-    strip.show();
-    delay(50);
-    strip.setLedColorData(led_channel, 0, 0, 0);
-    strip.show();
-    delay(50);
-  }
-  ESP.restart();
-}
-
 // ============================================================================
 // Filesystem (LittleFS) Update Handler - writes littlefs.bin to the "spiffs"
 // data partition via the Arduino Update library (U_SPIFFS). Same safety gate
@@ -580,28 +632,19 @@ static void finishFirmwareRequest(AsyncWebServerRequest *request) {
 // fsInvalidate(), leaving a partition that cannot be mounted rather than a
 // hybrid of two images; the web server then serves the recovery page.
 // ============================================================================
-static size_t fsBytesReceived = 0;
-static uint8_t fsHeadRx[32]; // first bytes as received - compared with the flash read-back on failure
-static size_t fsHeadRxLen = 0;
-
-// `wipe` = false only when nothing has been written yet (the old image is
-// intact, so put it back rather than erase it).
-static void fsUpdateFail(int code, const String &msg, bool wipe = true) {
-  Update.abort();
-  if (wipe) fsInvalidate(); else fsMountSafe();
-  otaUpdateInProgress = false;
-  otaSetResult(fsResult, code, msg);
-}
 
 void handleFSUpdate(AsyncWebServerRequest *request, String filename, size_t index, uint8_t *data, size_t len, bool final) {
   otaNoteWebActivity();
   if (index == 0) { fsResult.set = false; fsBytesReceived = 0; fsHeadRxLen = 0; }
   if (fsResult.set) return; // outcome already decided - drain the rest of the body
 
-  // SAFETY CHECK: Block update if system is not safe
-  if (!isSystemSafeForOTA()) {
-    if (index == 0) otaSetResult(fsResult, 403, "OTA BLOCKED: System not in safe state."); // nothing written
-    else fsUpdateFail(403, "OTA BLOCKED: system left the safe state mid-upload - re-upload the filesystem");
+  // SAFETY CHECK at the start only, before anything is erased. The web UI
+  // partition can't affect the car, and re-checking every chunk meant that in
+  // the car a single flicker of the speed / bus-fault / temp flag mid-upload
+  // hit fsUpdateFail(), which wipes the partition - a phone OTA then left the
+  // unit on the recovery page.
+  if (index == 0 && !isSystemSafeForOTA()) {
+    otaSetResult(fsResult, 403, "OTA BLOCKED: System not in safe state."); // nothing written
     return;
   }
 
@@ -677,10 +720,10 @@ void handleFSUpdate(AsyncWebServerRequest *request, String filename, size_t inde
 
     // brief green confirmation flash
     for (int i = 0; i <= 4; i++) {
-      strip.setLedColorData(led_channel, 0, ledBrightness / 2, 0);
+      strip.setLedColorData(ledChannel, 0, ledBrightness / 2, 0);
       strip.show();
       delay(40);
-      strip.setLedColorData(led_channel, 0, 0, 0);
+      strip.setLedColorData(ledChannel, 0, 0, 0);
       strip.show();
       delay(40);
     }
@@ -708,10 +751,10 @@ void setupOTA() {
   // Info endpoint
   webServer.on("/ota/info", HTTP_GET, [](AsyncWebServerRequest *request) {
     const esp_partition_t *running = esp_ota_get_running_partition();
-    esp_app_desc_t app_info;
+    esp_app_desc_t appInfo;
 
     if (running != NULL) {
-      esp_ota_get_partition_description(running, &app_info);
+      esp_ota_get_partition_description(running, &appInfo);
     }
 
     webServedOk = true; // a client reached the UI on this image - see otaRollbackTick()
@@ -730,9 +773,9 @@ void setupOTA() {
     json += "\"fsSize\":" + String(fsPartition() ? fsPartition()->size : 0) + ",";
     if (running != NULL) {
       json += "\"partition\":\"" + String(running->label) + "\",";
-      json += "\"appVersion\":\"" + String(app_info.version) + "\",";
-      json += "\"appDate\":\"" + String(app_info.date) + "\",";
-      json += "\"appTime\":\"" + String(app_info.time) + "\"";
+      json += "\"appVersion\":\"" + String(appInfo.version) + "\",";
+      json += "\"appDate\":\"" + String(appInfo.date) + "\",";
+      json += "\"appTime\":\"" + String(appInfo.time) + "\"";
     }
     json += "}";
     request->send(200, "application/json", json);
@@ -803,19 +846,18 @@ void setupOTA() {
     bool safe = isSystemSafeForOTA(false);
     String json = "{";
     json += "\"allowed\":" + String(safe ? "true" : "false") + ",";
-    json += "\"speed\":" + String(received_vehicle_speed) + ",";
+    json += "\"speed\":" + String(receivedVehicleSpeed) + ",";
     json += "\"canInitialized\":" + String((hasCANChassis || isStandalone) && (hasCANHaldex || isStandalone) ? "true" : "false") + ",";
     json += "\"busFailure\":" + String(isBusFailure ? "true" : "false") + ",";
     json += "\"controllerDisabled\":" + String(disableController ? "true" : "false") + ",";
-    json += "\"mode\":\"" + String(get_openhaldex_mode_string(state.mode)) + "\"";
+    json += "\"mode\":\"" + String(getOpenhaldexModeString(state.mode)) + "\"";
 
     if (!safe) {
       json += ",\"reason\":\"";
-      if (received_vehicle_speed > 0) json += "Vehicle moving. ";
-      if (!hasCANChassis && !isStandalone) json += "Chassis CAN not initialized. ";
-      if (!hasCANHaldex) json += "Haldex CAN not initialized. ";
+      // V11.00.12: only what isSystemSafeForOTA() really checks
+      if (receivedVehicleSpeed > 0) json += "Vehicle moving. ";
       if (isBusFailure) json += "CAN bus failure. ";
-      if (!disableController && state.mode != MODE_STOCK) json += "Controller active. ";
+      if (receivedTempProtection) json += "Haldex over-temperature protection on. ";
       json += "\"";
     } else {
       json += ",\"reason\":\"System safe for OTA update\"";
@@ -825,7 +867,7 @@ void setupOTA() {
     request->send(200, "application/json", json);
   });
 
-  // SAFETY-CRITICAL: Filesystem (web UI) update endpoint (access: see the web access gate in _API.cpp).
+  // SAFETY-CRITICAL: Filesystem (web UI) update endpoint (access: the web access gate, OpenHaldexC6_Access.cpp).
   // NOTE: must be registered BEFORE "/ota/update" - AsyncWebServer matches a
   // handler on "<uri>/..." prefixes too, so the firmware handler would otherwise
   // swallow filesystem uploads (same rule as /api/wifi/ssid in _API.cpp).
@@ -837,8 +879,8 @@ void setupOTA() {
     handleFSUpdate);
 
   // SAFETY-CRITICAL: OTA update endpoint (access is decided by the web access
-  // gate in _API.cpp; the safety gate - stationary, CAN healthy - is the control
-  // here, and the chip validates the image itself)
+  // gate; the safety gate - stationary, CAN healthy - is the control here, and
+  // the chip validates the image itself)
   webServer.on(
     "/ota/update", HTTP_POST,
     finishFirmwareRequest,
@@ -928,6 +970,4 @@ bool isOTAUpdateInProgress() {
 String getFirmwareVersion() {
   return String(FW_VERSION);
 }
-
-
 

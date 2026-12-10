@@ -2380,3 +2380,251 @@ button,
         gap: 1rem 1.5rem;
     }
 }
+
+
+/* ---- Upstream V9 to V11 features, styled to Edge's tokens ---------------- */
+
+/* Dashboard: the Haldex's own warnings (fault, limp, over-temperature). Same
+   red edge as the danger cards so it reads as a warning, not a setting. */
+.haldex-warning-card {
+    border: 1px solid var(--danger);
+    border-left: 4px solid var(--danger);
+    background: rgba(239, 68, 68, 0.08);
+}
+
+.haldex-warning-card h2 {
+    color: var(--danger);
+}
+
+/* Under the engagement gauge: which setting is holding lock at 0% */
+.lock-gate-hint {
+    margin-top: 0.5rem;
+    color: var(--warning);
+    text-align: center;
+}
+
+/* Generation picker: a saved generation with no option */
+.hint.gen-error {
+    color: var(--danger);
+}
+
+/* Small grey note inside a diag label (which generations fill this row) */
+.diag-sub {
+    display: block;
+    font-size: 0.7rem;
+    font-weight: 400;
+    color: var(--text-dim);
+    text-transform: none;
+    letter-spacing: 0;
+}
+
+/* CAN Test: IDs heard on each bus; an ID not heard for 3 s is greyed */
+.can-ids {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.75rem;
+    white-space: normal;
+    word-break: break-word;
+    text-align: right;
+}
+
+.can-ids .old {
+    color: var(--text-dim);
+    opacity: 0.6;
+}
+
+/* Text the user may want to copy (IDs, fault codes): long-press copy stays on */
+.allow-select {
+    -webkit-user-select: text;
+    user-select: text;
+}
+
+/* Gen2 KWP: the module refused the security key */
+.login-fault {
+    margin-top: 0.75rem;
+    padding: 0.75rem;
+    border: 1px solid var(--warning);
+    border-radius: var(--radius-md);
+    background: rgba(245, 158, 11, 0.08);
+}
+
+/* Drive mode select: one row per car drive profile, label left, mode right */
+.drive-mode-table {
+    display: grid;
+    grid-template-columns: 1fr minmax(8rem, 12rem);
+    gap: 0.5rem 0.75rem;
+    align-items: center;
+    margin-top: 0.75rem;
+}
+
+.drive-mode-table .input-select {
+    margin-bottom: 0;
+}
+
+/* Steering throttle override: Start % / Full % boxes side by side */
+.override-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 0.75rem;
+    margin-top: 0.5rem;
+    transition: opacity 0.15s;
+}
+
+/* Display options: Live Data Refresh select */
+.live-refresh-group {
+    margin-top: 0.75rem;
+}
+
+/* Expert buttons row with three buttons (Apply / Restore / Reset) */
+.map-controls.three {
+    grid-template-columns: 1fr 1fr 1fr;
+}
+
+/* Save button while the page holds changes the controller does not have */
+.btn-unsaved {
+    box-shadow: 0 0 0 2px var(--warning);
+}
+
+.unsaved-note {
+    margin-top: 0.5rem;
+    font-size: 0.8rem;
+    color: var(--warning);
+}
+
+/* Expert PT cells: dark shade of the cell colour, "PT" over the kept number */
+.map-cell.pt {
+    flex-direction: column;
+    line-height: 1.05;
+    filter: brightness(0.45) saturate(0.6);
+    border-style: dashed;
+}
+
+.map-cell .pt-label {
+    font-weight: 700;
+    color: #fff;
+}
+
+.map-cell .pt-kept {
+    font-size: 0.85em;
+    opacity: 0.6;
+}
+
+/* Steering lock scale curve chart (same frame as the tune chart) */
+.steer-chart {
+    background: var(--background);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 0.5rem;
+    margin-top: 0.5rem;
+}
+
+.steer-chart svg {
+    display: block;
+    width: 100%;
+    height: auto;
+}
+
+/* Draggable charts: hold a point, slide up / down. The SVG sits in .chart-svg
+   (redrawn), the touch overlay and the full-screen button sit above it. */
+.chart-drag {
+    position: relative;
+    overflow: hidden;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+}
+
+.chart-drag .chart-svg {
+    transform-origin: 0 0;
+}
+
+.chart-touch {
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    touch-action: pan-y;
+}
+
+.chart-expand {
+    position: absolute;
+    top: 0.4rem;
+    right: 0.4rem;
+    z-index: 2;
+    width: 44px; /* phone touch target */
+    height: 44px;
+    padding: 0.6rem;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    color: var(--text);
+    cursor: pointer;
+}
+
+.chart-expand svg {
+    width: 100%;
+    height: 100%;
+}
+
+/* Full screen chart */
+.chart-drag.chart-expanded {
+    position: fixed;
+    inset: 0;
+    z-index: 1000;
+    border-radius: 0;
+    border: none;
+    padding: 1rem;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.chart-drag.chart-expanded .chart-svg {
+    width: 100%;
+    height: 100%;
+}
+
+.chart-drag.chart-expanded svg {
+    width: 100%;
+    height: 100%;
+}
+
+.chart-drag.chart-expanded .chart-touch {
+    touch-action: none;
+}
+
+/* Phone held upright: turned 90 degrees so the chart gets the long side.
+   app.js sets the width / height / left of the host to the swapped screen size. */
+.chart-drag.chart-rotated {
+    inset: auto;
+    top: 0;
+    transform: rotate(90deg);
+    transform-origin: 0 0;
+}
+
+body.chart-open {
+    overflow: hidden;
+}
+
+/* Value bubble that follows the finger while a chart point is dragged */
+.drag-bubble {
+    position: fixed;
+    z-index: 1100;
+    transform: translate(-50%, -150%);
+    padding: 0.3rem 0.6rem;
+    border-radius: var(--radius-sm);
+    background: var(--surface-light);
+    border: 1px solid var(--border);
+    color: var(--text);
+    font-size: 0.8rem;
+    font-weight: 600;
+    white-space: nowrap;
+    pointer-events: none;
+}
+
+/* Sliders: a vertical scroll that starts on one must not move it (app.js
+   guardTrackTaps also undoes a press that does not start on the thumb) */
+input[type="range"] {
+    touch-action: pan-y;
+}

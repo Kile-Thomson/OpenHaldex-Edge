@@ -1,17 +1,17 @@
 // Characterization tests for the CAN bus-health failure-decision predicate.
 //
 // These pin the CURRENT behaviour of:
-//   * can_alerts_indicate_failure(alerts, failure_mask)  (src/OpenHaldexC6_Calculations.cpp)
+//   * canAlertsIndicateFailure(alerts, failureMask)  (src/OpenHaldexC6_Calculations.cpp)
 //   * the CAN_ALERTS_FAILURE_MASK composition             (include/OpenHaldexC6_defs.h)
 //
-// can_alerts_indicate_failure drives the always-on isBusFailure signal on both
+// canAlertsIndicateFailure drives the always-on isBusFailure signal on both
 // v2 CAN buses (R005/D005): a true verdict latches the failure and re-arms
 // twai_initiate_recovery_v2. The mask is the production failure set — every
 // enabled alert EXCEPT TWAI_ALERT_RX_DATA, which is a normal frame-received
 // notification, not a fault. A red assertion here means the detection logic or
 // the mask composition drifted; do NOT "fix" a golden to make a refactor pass.
 //
-// The predicate is pure arithmetic ((alerts & failure_mask) != 0) and references
+// The predicate is pure arithmetic ((alerts & failureMask) != 0) and references
 // no TWAI driver symbols, so it is host-executable. The TWAI_ALERT_* constants
 // and CAN_ALERTS_FAILURE_MASK arrive via OpenHaldexC6_Calculations.h ->
 // OpenHaldexC6_defs.h -> the native driver/twai.h stub.
@@ -22,20 +22,20 @@
 #include <OpenHaldexC6_Calculations.h> // pulls OpenHaldexC6_defs.h (TWAI_ALERT_* + CAN_ALERTS_FAILURE_MASK)
 
 // Real functions under test (src/OpenHaldexC6_Calculations.cpp).
-extern bool can_alerts_indicate_failure(uint32_t alerts, uint32_t failure_mask);
-extern bool can_alerts_indicate_recovered(uint32_t alerts, uint32_t recovered_mask);
+extern bool canAlertsIndicateFailure(uint32_t alerts, uint32_t failureMask);
+extern bool canAlertsIndicateRecovered(uint32_t alerts, uint32_t recoveredMask);
 
 void setUp(void) {}
 void tearDown(void) {}
 
 // ===========================================================================
-// can_alerts_indicate_failure(alerts, failure_mask)
+// canAlertsIndicateFailure(alerts, failureMask)
 // ===========================================================================
 
 void test_no_alerts_is_not_failure(void)
 {
   // (a) Boundary: zero alerts -> never a failure.
-  TEST_ASSERT_FALSE_MESSAGE(can_alerts_indicate_failure(0u, CAN_ALERTS_FAILURE_MASK),
+  TEST_ASSERT_FALSE_MESSAGE(canAlertsIndicateFailure(0u, CAN_ALERTS_FAILURE_MASK),
                             "no alerts set -> not a failure");
 }
 
@@ -43,14 +43,14 @@ void test_rx_data_alone_is_not_failure(void)
 {
   // (b) Negative: a normal received-frame alert is NOT a bus failure. RX_DATA is
   // in CAN_ALERTS_ENABLE but deliberately excluded from CAN_ALERTS_FAILURE_MASK.
-  TEST_ASSERT_FALSE_MESSAGE(can_alerts_indicate_failure(TWAI_ALERT_RX_DATA, CAN_ALERTS_FAILURE_MASK),
+  TEST_ASSERT_FALSE_MESSAGE(canAlertsIndicateFailure(TWAI_ALERT_RX_DATA, CAN_ALERTS_FAILURE_MASK),
                             "RX_DATA alone -> not a failure");
 }
 
 void test_bus_off_is_failure(void)
 {
   // (c) Positive: a hard bus-off alert trips detection on its own.
-  TEST_ASSERT_TRUE_MESSAGE(can_alerts_indicate_failure(TWAI_ALERT_BUS_OFF, CAN_ALERTS_FAILURE_MASK),
+  TEST_ASSERT_TRUE_MESSAGE(canAlertsIndicateFailure(TWAI_ALERT_BUS_OFF, CAN_ALERTS_FAILURE_MASK),
                            "BUS_OFF -> failure");
 }
 
@@ -58,7 +58,7 @@ void test_failure_bit_mixed_with_rx_data_is_failure(void)
 {
   // (d) Real-world: a failure bit OR'd with the benign RX_DATA still trips detection.
   const uint32_t mixed = TWAI_ALERT_BUS_ERROR | TWAI_ALERT_RX_DATA;
-  TEST_ASSERT_TRUE_MESSAGE(can_alerts_indicate_failure(mixed, CAN_ALERTS_FAILURE_MASK),
+  TEST_ASSERT_TRUE_MESSAGE(canAlertsIndicateFailure(mixed, CAN_ALERTS_FAILURE_MASK),
                            "BUS_ERROR|RX_DATA -> failure");
 }
 
@@ -82,7 +82,7 @@ void test_mask_includes_bus_off(void)
 }
 
 // ===========================================================================
-// can_alerts_indicate_recovered(alerts, recovered_mask) — S01/T04
+// canAlertsIndicateRecovered(alerts, recoveredMask) - S01/T04
 //
 // Mirrors the failure predicate but for TWAI_ALERT_BUS_RECOVERED. A true verdict
 // drives twai_start_v2 on the recovered bus and (when no fresh failure is present)
@@ -93,21 +93,21 @@ void test_mask_includes_bus_off(void)
 void test_no_alerts_is_not_recovered(void)
 {
   // (a) Boundary: zero alerts -> no recovery signalled.
-  TEST_ASSERT_FALSE_MESSAGE(can_alerts_indicate_recovered(0u, CAN_ALERTS_RECOVERED_MASK),
+  TEST_ASSERT_FALSE_MESSAGE(canAlertsIndicateRecovered(0u, CAN_ALERTS_RECOVERED_MASK),
                             "no alerts set -> not recovered");
 }
 
 void test_rx_data_alone_is_not_recovered(void)
 {
   // (b) Negative: a normal received-frame alert is NOT a recovery event.
-  TEST_ASSERT_FALSE_MESSAGE(can_alerts_indicate_recovered(TWAI_ALERT_RX_DATA, CAN_ALERTS_RECOVERED_MASK),
+  TEST_ASSERT_FALSE_MESSAGE(canAlertsIndicateRecovered(TWAI_ALERT_RX_DATA, CAN_ALERTS_RECOVERED_MASK),
                             "RX_DATA alone -> not recovered");
 }
 
 void test_bus_recovered_is_recovered(void)
 {
   // (c) Positive: the recovered alert trips the predicate on its own.
-  TEST_ASSERT_TRUE_MESSAGE(can_alerts_indicate_recovered(TWAI_ALERT_BUS_RECOVERED, CAN_ALERTS_RECOVERED_MASK),
+  TEST_ASSERT_TRUE_MESSAGE(canAlertsIndicateRecovered(TWAI_ALERT_BUS_RECOVERED, CAN_ALERTS_RECOVERED_MASK),
                            "BUS_RECOVERED -> recovered");
 }
 
@@ -115,7 +115,7 @@ void test_bus_recovered_mixed_with_rx_data_is_recovered(void)
 {
   // (d) Real-world: a recovered bit OR'd with benign RX_DATA still trips it.
   const uint32_t mixed = TWAI_ALERT_BUS_RECOVERED | TWAI_ALERT_RX_DATA;
-  TEST_ASSERT_TRUE_MESSAGE(can_alerts_indicate_recovered(mixed, CAN_ALERTS_RECOVERED_MASK),
+  TEST_ASSERT_TRUE_MESSAGE(canAlertsIndicateRecovered(mixed, CAN_ALERTS_RECOVERED_MASK),
                            "BUS_RECOVERED|RX_DATA -> recovered");
 }
 

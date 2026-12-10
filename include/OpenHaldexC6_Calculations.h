@@ -12,64 +12,127 @@ extern volatile bool haldexLearnActive;
 extern volatile bool haldexLearnCancel;
 extern volatile uint8_t haldexLearnStep;
 extern volatile uint8_t haldexLearnCF;
+void learnTableForget(); // V11.00.14 (2026-11-27): drop the learn table (generation changed - it was learned on another unit)
 
-float get_lock_target_adjustment();
+float getLockTargetAdjustment();
+
+// Which of the speed / throttle settings is holding lock at 0% right now, as
+// LOCK_GATE_* bits (see _defs.h); 0 = nothing is blocking.
+uint8_t lockGateBlocking();
+uint8_t lockGateReport(int modeInUse, bool expertPt); // status reason: 0 for Stock, FWD or a PT area, else lockGateBlocking()
 
 // Which force-mode value applies right now: 0..5 (Stock/FWD/5050/6040/7525/
 // Expert) when an enabled force trigger's flag is active (priority picked by
 // forceModesPriority), or -1 when no force mode applies. Used by
-// get_lock_target_adjustment and by the inline gateway to detect "effective
+// getLockTargetAdjustment and by the inline gateway to detect "effective
 // mode is Stock", which must mean untouched passthrough - never frame edits
-// built from mirrored engagement (the stuck-at-100% feedback loop). Pure logic
-// over the force-mode globals, host-testable.
-int get_forced_mode_value();
+// built from mirrored engagement (the stuck-at-100% feedback loop).
+int getForcedModeValue();
+
+// The mode the car's drive mode select is forcing right now (0..5), or -1 when the
+// feature is off, the drive profile hasn't been read in the last 3 s, or that
+// profile is set to N/A. Lowest priority: TC / hazards / external button win.
+int getDriveModeForcedValue();
+static float getExpertLockTarget();
+uint8_t getLockTargetAdjustedValue(uint8_t value, bool invert);
+
+// Direct-lock request units (V11.00.0) - see OpenHaldexC6_Calculations.cpp
+uint8_t lockRequestPercent();               // 0-100 % to ask for now (learn sweep, learn table, lock gates applied)
+uint8_t vagLockRequestByte(uint8_t fullSteps, uint8_t fullLockByte); // Bremse_4 byte 0: 0x7F at 0 %, 0x81..0xFC, fullLockByte at 100 %
+uint8_t gen4LockRequestByte();   // Gen4 0BR Bremse_4 byte 0: lock % of the present capacity (0x81..0xFD), 0xFE at 100 % (2026-11-27)
+uint16_t gen4CapacityUnits();    // Gen4 0BR present capacity F1B00 from its oil temperature (0x2C0 b4), MODELLED
+
+// Brake / handbrake / ABS for the Haldex (V11.00.0)
+bool brakeForHaldex();      // Follow Brake on and the brake pedal is pressed (wire or CAN)
+bool handbrakeForHaldex();  // Follow Handbrake on and the handbrake is pulled (wire or CAN)
+bool absBrakingForHaldex(); // Follow ABS on and the ABS module is braking
+
+// Gen1 02D lock request (V11.00.0) - see OpenHaldexC6_Calculations.cpp
+uint8_t gen2LockRequestByte();                       // V11.00.13 Bremse_4 byte 0 ceiling: 0x7F at 0 %, 0x81..0xE9, 0xFD at 100 %
+uint8_t gen1LockRequestByte();                      // Bremse_4 byte 0 ceiling: 0x7F at 0 %, 0x81..0xC9, 0xFD at 100 %
+bool gen1CeilingRequestActive();                // true when Bremse_4 byte 0 is the lock request (standalone, or the car sends 0x2A0)
+uint8_t gen1DemandValue(uint8_t fullValue);    // Motor_1 / Bremse_3 demand byte (max while the ceiling is the lock request)
+uint8_t gen1LossTorqueByte(uint8_t oemValue); // Motor_1 byte 6 loss torque (subtracted by the unit)
+
+// Gen2 7H0 / 1K0 (V11.00.0) - see OpenHaldexC6_Calculations.cpp
+uint8_t gen2DemandValue(uint8_t fullValue);      // Motor_1 b1/b5, Bremse_3 slip byte: full while the Bremse_4 lock request is on the bus and lock is wanted
+
+// ---- Our frames vs the car's (V11.00.7) -------------------------------------
+// Every frame-edit generation, both modes: a block ON = the Haldex gets OUR
+// whole frame for that ID (the standalone builders) and the car's copy is held
+// back; OFF = the car's own frame goes through untouched. Car IDs that aren't
+// in the block table go through in normal mode and are held back in
+// standalone, except during Long Learn (unlistedPassMode) and the IDs Long
+// Learn found cut the lock (heldBackIds - never passed).
+bool stockEffective();    // effective mode is Stock (force triggers applied), or Expert sitting in a PT area
+bool expertPtActive();   // V11.00.12: Expert is the mode in use and the live point is in a PT area of the map
+bool ownFramesActive();  // our frames are going to the Haldex right now
+const char *learnNotPossibleReason(); // nullptr = Learn can command lock now (any mode); else why not (OEM on a standalone-only generation)
+// lockTarget from mode / triggers / gates, with the engage / release ramps.
+// updateLockTarget takes stateMutex itself: never call it while holding the lock.
+// It has no firmware caller; the native tests use it.
+// updateLockTargetLocked is the same body for callers that already hold it,
+// and is what the firmware calls (the standalone 100 ms bucket and the Gen4.1
+// chassis path, both under their hold).
+void updateLockTarget();
+void updateLockTargetLocked();
 
 // Slew one step of the lock-target rate limiter. Ramp times are milliseconds for
-// a full 0<->100 travel: rising transitions take engage_ms, falling transitions
-// take release_ms. 0 ms = instant in that direction (rising 0 is the historical
-// instant lock-up; falling 0 is an instant release, replacing the old %/s scheme
-// where release rate 0 meant "never releases" - a stuck-locked footgun on a car).
-// A ramp of N ms moves 100000 * dt_s / N percent per step. Pure, host-testable.
-float lock_rate_limit_step(float current, float target, uint16_t engage_ms, uint16_t release_ms, float dt_s);
+// a full 0<->100 travel: rising transitions take engageMs, falling transitions
+// take releaseMs. 0 ms = instant in that direction (falling 0 is an instant
+// release, where the old %/s scheme read rate 0 as "never releases").
+// A ramp of N ms moves 100000 * dtS / N percent per step. Pure, host-testable.
+float lockRateLimitStep(float current, float target, uint16_t engageMs, uint16_t releaseMs, float dtS);
 
 // One-time migration of a persisted lock-ramp rate (%/s, the pre-ms unit) to the
-// new full-travel time in milliseconds. rate <= 0 maps to 0 ms (instant);
-// otherwise ms = round(100000 / rate), clamped to the 1000 ms slider ceiling
-// (so a very slow legacy rate becomes the 1 s maximum). Pure, host-testable.
-uint16_t lock_ramp_ms_from_rate(float rate_per_sec);
+// full-travel time in ms. rate <= 0 maps to 0 ms (instant); otherwise
+// ms = round(100000 / rate), clamped to the 1000 ms slider ceiling. Pure.
+uint16_t lockRampMsFromRate(float ratePerSec);
 
-// v9 %/s lock-release rate (web + BLE, 5..500) <-> the ms-for-full-travel the
-// ramp stores. See Calculations.cpp.
-uint16_t lock_ramp_ms_from_pct_rate(uint16_t rate_per_sec);
-uint16_t lock_pct_rate_from_ramp_ms(uint16_t ramp_ms);
-float steering_curve_percent(float angle, const uint16_t *arr, const uint8_t *scale, uint8_t count);
-void steering_taper_from_curve(const uint16_t *arr, const uint8_t *scale, uint8_t count,
-                               uint16_t &start_deg, uint16_t &full_deg, uint8_t &floor_pct);
-void steering_curve_from_taper(uint16_t start_deg, uint16_t full_deg, uint8_t floor_pct,
-                               uint16_t arr[steeringArrayCount], uint8_t scale[steeringArrayCount]);
+// %/s lock-release rate (web, BLE, backup files) <-> the ms-for-full-travel the
+// ramp stores. Rate -> ms: 500 or more = 0 ms (instant, what 0 ms reads back
+// as), under 100 = 1000 ms (the ceiling of the ms key and the NVS migration).
+// ms -> rate: 0 ms reads as 500, otherwise clamped to 5..500. Pure.
+uint16_t lockRampMsFromPctRate(uint16_t ratePerSec);
+uint16_t lockPctRateFromRampMs(uint16_t rampMs);
 
-// Geometry-compensated per-corner wheel slip. Given the four raw ABS wheel-speed
-// counts (any consistent unit; MQB 0x0B2 is 0.0075 km/h/LSB) in [FL, FR, RL, RR]
-// order, the SIGNED steering-WHEEL angle in 0.1-deg units (negative = left,
-// positive = right), the rack ratio (steering-wheel deg per road-wheel deg, e.g.
-// ~15.6 for MQB), and the car geometry (wheelbase and front/rear track in mm),
-// fill slip_out[0..3] with each corner's slip as whole-percent int8 (1%/LSB,
-// clamped -100..+127). Slip is actual_i / expected_i - 1, where expected_i is the
-// speed pure Ackermann geometry predicts for that corner's turn radius at the
-// current steering angle, normalised so the four expected speeds share the
-// measured mean. Positive => spinning faster than geometry allows (losing grip);
-// negative => the reference/dragging corner. On a straight the radii are equal so
-// it reduces to speed-vs-average. Returns false and zeroes slip_out when the mean
-// speed is below min_speed_raw (too slow to trust) or an input is degenerate.
-// LIMITATION: a relative method - if all four corners break loose equally it reads
-// ~0 slip. Pure float/trig math, no Arduino/TWAI symbols, host-testable.
-bool compute_corner_slip(const uint16_t wheel_raw[4], int16_t steer_wheel_tenths,
-                         float steering_ratio, uint16_t wheelbase_mm,
-                         uint16_t track_front_mm, uint16_t track_rear_mm,
-                         uint16_t min_speed_raw, int8_t slip_out[4]);
-static float get_expert_lock_target();
-uint8_t get_lock_target_adjusted_value(uint8_t value, bool invert);
-void getLockData(twai_message_t& rx_message_chs);
+#define CAR_BLOCK_SLOTS 32 // per-bit frame capture: every generation's blocks fit in bits 0-31
+#define UNLISTED_MAX 64    // car IDs outside the block table we keep track of (more = one "overflow" group)
+#define HELD_BACK_MAX 4    // car IDs Long Learn can keep away from the Haldex
+
+struct CarFrameSeen
+{
+    uint32_t id;     // CAN ID
+    uint32_t lastMs; // millis() when last seen (0 = never)
+    uint8_t data[8];
+    uint8_t dlc;
+    bool extd;       // 29-bit ID
+};
+extern CarFrameSeen carBlockFrame[CAR_BLOCK_SLOTS]; // last car frame per block bit (active generation)
+extern uint8_t ourBlockData[CAR_BLOCK_SLOTS][8];    // last frame WE sent per block bit
+extern uint32_t ourBlockMs[CAR_BLOCK_SLOTS];        // millis() of that send (0 = never)
+extern CarFrameSeen unlistedFrames[UNLISTED_MAX];   // car IDs outside the block table, in order first seen
+extern volatile uint8_t unlistedCount;
+extern volatile bool unlistedOverflow;              // more unlisted IDs than UNLISTED_MAX were seen
+
+enum
+{
+    UNL_FOLLOW_MODE = 0, // normal mode: pass; standalone: hold back (the bench bus)
+    UNL_HOLD_ALL,        // Long Learn "all ours": every unlisted car ID held back
+    UNL_PASS_SET         // Long Learn: only unlistedPassSet (+ the overflow group if unlistedPassOverflow) go through
+};
+extern volatile uint8_t unlistedPassMode;
+extern volatile uint64_t unlistedPassSet;  // bit i = unlistedFrames[i]
+extern volatile bool unlistedPassOverflow;
+extern uint32_t heldBackIds[HELD_BACK_MAX]; // ID | HELD_BACK_EXTD for 29-bit; 0 = empty slot. Saved.
+#define HELD_BACK_EXTD 0x80000000UL
+
+void noteOurFrame(const twai_message_t &f);     // standaloneTx(): remember what we sent per block
+bool carFrameToHaldex(const twai_message_t &f); // can.cpp: should this car frame go to the Haldex?
+void resetFrameCapture();                       // forget captured car / our frames and unlisted IDs
+
+// Starts the manual Learn task. Refused (haldexLearnStep = 103) above
+// learnMaxSpeed, and a no-op while any learn runs.
 void startHaldexLearn();
 
 // Blocking learn sweep (CF 0..100, 300 ms/step) - the body of the manual Learn
@@ -83,21 +146,31 @@ bool runLearnSweep(uint32_t preHoldMs = 0);
 // Gen5 (0CQ/VAQ) ESP_19 wheel-speed simulation, shared by standalone frame
 // generation and normal-mode in-place editing (both call this so the two
 // copies can't drift). Wheel speed MUST keep changing or the Haldex slowly
-// disengages (found by trial and error on real hardware). A lock_target-
+// disengages (found by trial and error on real hardware). A lockTarget-
 // proportional front/rear delta was tried here and made things worse on the
 // car (lock faded then collapsed to 0%), so this stays the flat, proven
 // dither. Fills data[0..7] and advances the shared counters.
-void fill_esp19_wheel_speeds(uint8_t data[8]);
+// V11.00.0: the speeds no longer scale with the lock (OEM code, spec_gen5_0cq
+// D6) - they are always the values that used to be sent at 100 % lock.
+void fillEsp19WheelSpeeds(uint8_t data[8]);
+
+// Gen5 0CQ ESP_14 lock request (V11.00.0) - see OpenHaldexC6_Calculations.cpp.
+// 0..250 for ESP_14 bytes 6 AND 7 (Min = Max = exact clutch target, 0.4 %/step).
+uint8_t gen5Esp14LockRequestByte();
 
 // Motor_11 (0x0A7) BPK packing, shared by standalone generation and normal-mode
 // in-place editing so the two can't drift. Fills data[0..7] (byte 0 is left as
 // a CRC placeholder for the caller) from the runtime BPK tunables in defs.h.
-void fill_motor11_bpk(uint8_t data[8], uint8_t counter);
+void fillMotor11Bpk(uint8_t data[8], uint8_t counter);
 
 // Danger Zone is live this cycle: toggle on, full lock requested (> 99 %), not
 // in a learn sweep. When true the Motor_11 packers use BPK packing with the
 // ceiling raised to dangerZoneNm, whatever the Fix Hunting toggle says.
 bool dangerZoneActive();
+
+// Effective Motor_11 BPK ceiling: the user's calibration, raised to the Danger
+// Zone value while it is live, never above the 509 Nm the 10-bit field holds.
+uint16_t bpkEffectiveCeilingNm(uint16_t ceilingNm, bool dangerActive, uint16_t dangerNm);
 
 // Stores what the Motor_11 BPK packer computed this cycle, for the serial lab
 // task to stream out. Called from both BPK code paths at the Motor_11 rate.
@@ -109,7 +182,12 @@ void bpkLogSample(uint16_t torqueNm, uint16_t istNm, uint16_t solfNm);
 // instead of rebuilding firmware per experiment. See OpenHaldexC6_SerialLab.cpp.
 void setupSerialLab();
 
-// ---- Long Learn (automated frame-block bisection) --------------------------
+// ---- Long Learn (V11.00.7: our frames vs the car's) -------------------------
+// Finds which frame the Haldex needs from US in this car. All ours (= the
+// bench bus) must reach LL_REACH_MIN smoothly; then each block is swapped to
+// the car's frame on its own - a drop below LL_REACH_MIN at full lock means
+// KEEP OURS - and the car IDs we don't know are let through to find one we're
+// missing. See longLearnTask() in tasks.cpp for the flow.
 // Scores a learn table for "smoothness": the Haldex may jump on its first
 // engage step (e.g. 0 -> 30 %) but after that must climb without steps larger
 // than LL_STEP_MAX and reach LL_REACH_MIN by CF 100.
@@ -122,382 +200,286 @@ struct LearnScore
     uint8_t score;      // 0-100 composite used to rank configurations
     bool smooth;        // passes all three smoothness criteria
 };
-#define LL_REACH_MIN 90     // % engagement required at CF 100
+#define LL_REACH_MIN 90     // % engagement at CF 100 that counts as "full lock" (all ours must reach it; a swap below it = keep ours)
 #define LL_STEP_MAX 8       // largest tolerated single-step rise after engage
 #define LL_ENGAGE_MAX_CF 60 // must have started engaging by this CF
-#define LL_TOLERANCE 4      // minimum deviation (%) treated as "no change";
-                            // raised to the measured reference-to-reference noise
-#define LL_NOISE_MAX 10     // two all-on point reference reads further apart than
-                            // this (worst point) are too noisy to judge blocks by
-// CF points each block is read at - spread over the ramp so a block that only
-// matters at part lock (a step at 20%, say) isn't missed on a clean 100%.
+#define LL_BPK_STEP_NM 40   // 0CQ retry: torque-ceiling walk step (units differ in the ceiling they need)
+#define LL_BPK_MAX_NM 500   // 0CQ retry: highest ceiling the walk tries
+#define LL_MOVING_KMH 5     // Long Learn stops (and restores) above this road speed
+// CF points each swap is read at. Only the 100 % point decides; the others are
+// logged so a part-lock change can still be seen in the report.
 #define LL_NPTS 4
 static const uint8_t LL_POINT_CF[LL_NPTS] = {20, 40, 70, 100};
-#define LL_BPK_ACCEPT 90    // return% Long Learn treats as good enough before it
-                            // starts changing BPK settings. 100% is the aim, but
-                            // 90+ is accepted rather than chasing the last few
-                            // points into the pressure-relief regime.
 void scoreLearnTable(const uint8_t *table, LearnScore &out);
-
-// Long Learn comparison seams (pure; used by longLearnTask in tasks.cpp).
-// Worst |t - ref| over CF 0-100 and the mean signed difference.
-void ll_compare_curves(const uint8_t *t, const uint8_t *ref, uint8_t &maxDev, int8_t &meanDelta);
-// Same over the LL_NPTS point reads.
-void ll_compare_points(const uint8_t *a, const uint8_t *ref, uint8_t &maxDev, int8_t &meanDelta);
-// Verdict (LLB_*) for a read with block(s) off against the proven reference:
-// within tol and smooth -> LLB_REMOVED; lower or not smooth -> LLB_NEEDED;
-// higher -> LLB_HARMFUL (an effect, so still kept on).
-uint8_t ll_judge(bool smooth, uint8_t maxDev, int8_t meanDelta, uint8_t tol);
-// Effective Motor_11 BPK ceiling: the user's calibration, raised to the Danger
-// Zone value while it is live, never above the 509 Nm the 10-bit field holds.
-uint16_t bpk_effective_ceiling_nm(uint16_t ceilingNm, bool dangerActive, uint16_t dangerNm);
 
 // Phase numbers are also sent over ESP-NOW (ohx status longPhase) - append only.
 enum
 {
     LL_IDLE = 0,
-    LL_SWEEP,     // "Reference": all-on sweeps that must prove a smooth 100% first
-    LL_BPK,       // "BPK Adjust" (Gen5 only): hunting/short -> BPK packing + torque ceiling
-    LL_BLOCKS,    // "Testing Blocks": each candidate off on its own, full sweep, back on
+    LL_SWEEP,     // "All ours": every block ours, every car ID held back, full sweep
+    LL_BPK,       // "Retry": all ours not smooth / short - again; 0CQ: Fix Hunting on, then the torque-ceiling walk
+    LL_BLOCKS,    // "Car's frames": each block swapped to the car's on its own
     LL_FINAL,     // confirmation sweep on the final set
     LL_DONE,
     LL_CANCELLED,
-    LL_FAILED     // see longLearnFailReason - previous state restored
+    LL_FAILED,    // see longLearnFailReason - previous state restored
+    LL_UNLISTED   // "Unknown car IDs": the car IDs we don't have a block for
 };
 enum
 {
     LLF_NONE = 0,
-    LLF_NO_DATA,    // a reference sweep got no Haldex feedback at all
-    LLF_NOT_SMOOTH, // all blocks on did not give a smooth 100% - nothing to compare against
-    LLF_NOISY       // the two point reference reads disagree by more than LL_NOISE_MAX
+    LLF_NO_DATA,    // all ours got no Haldex feedback at all
+    LLF_NOT_SMOOTH, // all ours did not give a smooth LL_REACH_MIN (after the retry)
+    LLF_REF_LOW,    // the all-ours quick read at 100 % was below LL_REACH_MIN
+    LLF_MOVED       // the car moved during the run
 };
 enum
 {
-    LLB_UNTESTED = 0, // candidate, not yet tested
-    LLB_CORE,         // lock-driven block - always sent, never tested (unless Test All)
-    LLB_NEEDED,       // off on its own read lower at the test points -> kept on
-    LLB_REMOVED,      // off on its own made no difference -> left off
-    LLB_HARMFUL       // off on its own read higher -> still kept on, flagged
+    LLB_UNTESTED = 0, // not tested (yet)
+    LLB_CORE,         // core block - always ours, not tested (unless Test All)
+    LLB_NEEDED,       // KEEP OURS: with the car's frame (or none) full lock dropped below LL_REACH_MIN
+    LLB_REMOVED,      // the car's frame is fine (or the car doesn't send it and ours isn't needed) -> off
+    LLB_HARMFUL       // (no longer produced - kept so old numbers read the same)
 };
 enum
 {
-    LLS_BASELINE = 0, // all-on full sweep (first sweep / reference curve)
-    LLS_POINTS,       // all-on LL_POINT_CF reference read (was LLS_FLOOR, unused)
-    LLS_BLOCK,        // one candidate block off, LL_POINT_CF read
+    LLS_BASELINE = 0, // all ours, full sweep
+    LLS_POINTS,       // all ours, LL_POINT_CF quick read (the reference)
+    LLS_BLOCK,        // one block swapped to the car's, LL_POINT_CF read
     LLS_FINAL,        // confirmation sweep
-    LLS_BPK           // BPK packing / torque-ceiling candidate (Gen5 only)
+    LLS_BPK,          // retry: a full sweep (bit 0xFF) or a torque-ceiling hold at 100 % (bit 0xFE, 0CQ)
+    LLS_UNLISTED      // unknown car IDs let through: bit = how many IDs, pts = the read
 };
 struct LongLearnSweep
 {
     uint8_t kind;     // LLS_*
-    uint8_t bit;      // block bit under test (0xFF = n/a)
-    uint8_t floorPct; // esp14MinFloorPct during the sweep
-    uint16_t bpkNm;   // bpkCeilingNm during the sweep (Gen5 only; 0 elsewhere)
-    uint8_t verdict;  // LLB_* for block sweeps, 1/0 smooth/reached-100 for the rest
-    uint8_t maxDev;   // block: worst |read - ref| over the points; final: over CF 0-100
-    int8_t meanDelta; // block/final: mean (read - reference), sign = direction
-    uint8_t pts[LL_NPTS]; // point reads (LLS_POINTS / LLS_BLOCK), else 0
-    LearnScore s;     // point reads: reach = 100% point, engage = first non-zero point
+    uint8_t bit;      // LLS_BLOCK: block bit; LLS_UNLISTED: number of IDs let through; else 0xFF
+    uint8_t verdict;  // LLB_* for block reads, 1 = reached full lock for unlisted reads, 1/0 smooth for sweeps
+    bool fixHunting;  // Fix Hunting during this read (0CQ)
+    uint16_t bpkNm;   // torque ceiling (bpkCeilingNm) during this read (0CQ)
+    uint8_t pts[LL_NPTS]; // point reads (LLS_POINTS / LLS_BLOCK / LLS_UNLISTED), else 0
+    LearnScore s;     // full sweeps: the score; point reads: reach = the 100 % point
 };
 #define LL_MAX_SWEEPS 80
 #define LL_NOTES_LEN 200
 
+// The car while a test ran (from the car's CAN and our input wires)
+struct LLCarState
+{
+    uint8_t flags;  // LLST_*
+    uint16_t speed; // km/h
+    uint16_t rpm;
+};
+#define LLST_BRAKE_CAN 0x01     // brake pedal (car CAN)
+#define LLST_HANDBRAKE_CAN 0x02 // handbrake (car CAN)
+#define LLST_ABS_CAN 0x04       // ABS braking (car CAN)
+#define LLST_BRAKE_WIRE 0x08    // brake input wire
+#define LLST_HANDBRAKE_WIRE 0x10 // handbrake input wire
+#define LLST_CHASSIS_CAN 0x80   // the car's CAN was being received
+
+// Unknown car IDs (no block in our table)
+enum
+{
+    LLU_NOT_RUN = 0,  // not reached
+    LLU_NONE_SEEN,    // the car sent nothing we don't know (or no car - bench)
+    LLU_NO_EFFECT,    // all of them through together: still full lock
+    LLU_FOUND,        // the ID(s) in longLearnUnlistedHits cut the lock - now held back
+    LLU_COMBINATION   // they cut the lock together but no single half of them does - not narrowed down
+};
+struct LLUnlistedHit
+{
+    uint32_t id;     // CAN ID (0xFFFFFFFF = the overflow group of IDs beyond UNLISTED_MAX)
+    bool extd;
+    uint8_t dlc;
+    uint8_t data[8]; // the car's bytes
+};
+
 extern volatile bool longLearnActive;
 extern volatile bool longLearnCancel;
-extern volatile bool longLearnSpeedAborted; // run stopped because the car moved (learn interlock)
 extern volatile uint8_t longLearnPhase;      // LL_*
-extern volatile uint8_t longLearnSweepIdx;   // sweeps completed so far
-extern volatile uint8_t longLearnSweepTotal; // estimated total (exact after the floor phase)
+extern volatile uint8_t longLearnSweepIdx;   // reads completed so far
+extern volatile uint8_t longLearnSweepTotal; // estimated total
 extern volatile int16_t longLearnCurrentBit; // block being tested (-1 = none)
 extern uint8_t longLearnGenIdx;              // FE_GEN_* the run belongs to
 extern uint8_t longLearnGeneration;          // haldexGeneration the run belongs to
-extern bool longLearnTestAll;                // also bisect the default (core) blocks
+extern bool longLearnTestAll;                // also swap the core blocks
+extern bool longLearnWasStandalone;          // mode the run was made in
 extern uint8_t longLearnBlockResult[64];     // LLB_* per bit
-extern LearnScore longLearnBaseline;
+extern LearnScore longLearnBaseline;         // all ours
 extern LearnScore longLearnFinal;
 extern bool longLearnBaselineValid;
 extern bool longLearnFinalValid;
-extern uint8_t longLearnFloorStart;  // esp14MinFloorPct before the run
-extern uint8_t longLearnFloorResult; // esp14MinFloorPct chosen by the run
-extern uint64_t longLearnMaskStart;  // active mask before the run (restored on cancel)
-extern uint16_t longLearnBpkStart;   // bpkCeilingNm before the run (Gen5; restored on cancel/failure)
-extern bool longLearnBpkAdjusted;    // true if the BPK-adjust phase changed packing or ceiling
-extern uint8_t longLearnFailReason;  // LLF_* when longLearnPhase == LL_FAILED
-extern uint8_t longLearnNoise;       // worst |refA - refB| over CF 0-100
-extern uint8_t longLearnTol;         // deviation threshold actually used (max(LL_TOLERANCE, noise))
-extern bool longLearnInteraction;    // the "no effect" blocks off TOGETHER changed the curve -> all left on
+extern uint64_t longLearnMaskStart;          // active mask before the run (restored on cancel)
+extern bool longLearnFixHuntingSet;          // the retry turned Fix Hunting on and it was kept
+extern uint16_t longLearnBpkStart;           // bpkCeilingNm before the run (restored on cancel / failure)
+extern bool longLearnBpkAdjusted;            // the retry's ceiling walk changed bpkCeilingNm and it was kept
+extern volatile bool longLearnMoved;         // the car moved: the run was stopped
+extern uint8_t longLearnFailReason;          // LLF_* when longLearnPhase == LL_FAILED
+extern uint8_t longLearnRefPts[LL_NPTS];     // all-ours quick read
+extern bool longLearnInteraction;            // the confirmation failed -> every block left ours
+extern LLCarState longLearnStartState;       // the car when the run started
+// Per block bit, captured during that block's swap test:
+extern bool longLearnCarSent[CAR_BLOCK_SLOTS];        // the car sent this ID during the test
+extern uint8_t longLearnCarDlc[CAR_BLOCK_SLOTS];
+extern uint8_t longLearnCarBytes[CAR_BLOCK_SLOTS][8]; // the car's frame
+extern uint8_t longLearnOurBytes[CAR_BLOCK_SLOTS][8]; // ours (all ours, just before the swap)
+extern LLCarState longLearnTestState[CAR_BLOCK_SLOTS]; // the car during the test
+// Unknown car IDs
+extern uint8_t longLearnUnlistedResult;               // LLU_*
+extern uint8_t longLearnUnlistedSeen;                 // how many were seen by that step
+extern bool longLearnUnlistedOverflowSeen;
+extern LLUnlistedHit longLearnUnlistedHits[HELD_BACK_MAX];
+extern uint8_t longLearnUnlistedHitCount;
 extern LongLearnSweep longLearnSweeps[LL_MAX_SWEEPS];
 extern uint8_t longLearnSweepCount;
 extern uint32_t longLearnStartMs;
 extern uint32_t longLearnEndMs;
 extern char longLearnNotes[LL_NOTES_LEN + 1]; // user chassis/car notes (exported with the report)
 
-bool startLongLearn(bool testAll); // false if already running / not a gated generation
+// false if already running / not a frame-edit generation. *why gets a reason.
+bool startLongLearn(bool testAll, const char **why = nullptr);
+void longLearnStopIfMoving(); // called from every Long Learn wait: stops the run if the car moves
 
 // Steering-angle lock-scale telemetry (for the engagement-split display).
-bool steering_scale_is_active();
-uint8_t steering_scale_requested_pct();
-uint8_t steering_scale_result_pct();
+bool steeringScaleIsActive();
+uint8_t steeringScaleRequestedPct();
+uint8_t steeringScaleResultPct();
+uint8_t steeringThrottleOverridePct(); // how much of the steering reduction the throttle is cancelling (0-100 %)
 
-// Scale a received Haldex engagement byte to a 0..100 percentage.
-// Replaces a raw Arduino map(raw, in_min, in_max, 0, 100) at the CAN parse site:
-// for valid in-window frames the result is identical, but raw bytes outside
-// [in_min,in_max] are clamped (below -> 0, above -> 100) instead of extrapolated,
-// so the uint8_t result can never wrap or exceed 100. Returns 0 if in_max<=in_min.
-uint8_t scale_haldex_engagement(uint8_t raw, uint8_t in_min, uint8_t in_max);
+// Piecewise-linear steering curve: lock multiplier (0-100) for a steering-wheel
+// angle magnitude (deg). Past the last breakpoint the last value holds. Pure.
+float steeringCurvePercent(float angle, const uint16_t *arr, const uint8_t *scale, uint8_t count);
+// Edge's three-knob taper (start / full / floor) <-> the breakpoint curve.
+void steeringTaperFromCurve(const uint16_t *arr, const uint8_t *scale, uint8_t count,
+                            uint16_t &startDeg, uint16_t &fullDeg, uint8_t &floorPct);
+void steeringCurveFromTaper(uint16_t startDeg, uint16_t fullDeg, uint8_t floorPct,
+                            uint16_t arr[steeringArrayCount], uint8_t scale[steeringArrayCount]);
 
-// Learn-table lookup. Returns the smallest index i in 0..100 with
-// table[i] >= target - the lowest correction factor whose learned engagement
-// meets the requested lock target. When NO entry meets target (more lock
-// requested than was ever learned), returns the index of the MAXIMUM learned
-// engagement (argmax) - the CF that produced the most lock the sweep actually
-// measured. NOT 100: a hardcoded 100 commands the full frame value for a target
-// the car never learned (the stuck-at-100% symptom on a light-load or partial
-// learn), the inverse of the old loop's fall-through 0. argmax never
-// extrapolates past learned data; an all-zero table yields 0. Pure array math,
-// host-testable.
-uint8_t lookup_learn_correction_factor(const uint8_t* table, uint8_t target);
+// Geometry-compensated per-corner slip (adopted from OpenHaldex-Edge by Rekt /
+// Kile Thomson - see THIRD_PARTY_NOTICES.md). wheelRaw is [FL, FR, RL, RR] in ESP_19
+// units; steerWheelTenths is signed steering-wheel angle in 0.1 deg. Returns
+// false (and all-zero slipOut) when the car/geometry is degenerate or too slow;
+// otherwise fills slipOut[4] with signed slip % per corner. Pure math.
+bool computeCornerSlip(const uint16_t wheelRaw[4], int16_t steerWheelTenths,
+                         float steeringRatio, uint16_t wheelbaseMm,
+                         uint16_t trackFrontMm, uint16_t trackRearMm,
+                         uint16_t minSpeedRaw, int8_t slipOut[4]);
 
-// Reduce one CF settle window's burst of engagement samples into the value
-// recorded in the learn table. Robust against the two artifacts seen on a live
-// car during a learn scan:
-//   * pump overshoot - near lock-up the Haldex ECU's own duty loop briefly
-//     drives full PWM, so a single feedback frame decodes to ~100 before it
-//     backs off (audible pump oscillation above ~60% engagement);
-//   * CAN dropout - a momentary 0 frame.
-// The old loop took ONE raw sample at the end of the settle and only glazed a 0,
-// so a lone overshoot frame was written verbatim; scale_haldex_engagement clamps
-// anything at/above the window top to a clean 100, and lookup_learn_correction_factor
-// (smallest CF whose learned engagement meets target) then collapses the whole
-// upper map onto that CF - one spike poisons the calibration.
-// This takes the median of the window so a lone spike or dropout cannot move the
-// recorded value, then clamps monotonic non-decreasing against prev_recorded:
-// learned engagement can only rise with CF, so this both keeps the lookup
-// coherent and subsumes the dropout-glaze (an all-zero window can't pull the
-// recorded value below the previous CF's). n == 0 returns prev_recorded. Uses a
-// lower median so an even spike/clean split still rejects the spike. Pure,
-// host-testable (no Arduino/TWAI symbols).
-uint8_t learn_reduce_samples(const uint8_t* samples, uint8_t n, uint8_t prev_recorded);
+// ---- Edge pure seams (host-tested under env:native) --------------------------
+// No Arduino / TWAI / NVS symbols in any of these, so test/test_* link against
+// the shipped code itself.
 
-// Learn-sweep finalization seam, called by haldexLearnTask under stateMutex.
+// Scale a received Haldex engagement byte to 0..100 %. Unlike Arduino map(),
+// raw bytes outside [inMin, inMax] are clamped (below -> 0, above -> 100), so
+// the result can never wrap or exceed 100. Returns 0 if inMax <= inMin.
+uint8_t scaleHaldexEngagement(uint8_t raw, uint8_t inMin, uint8_t inMax);
+
+// Learn-table lookup: the smallest index i in 0..100 with table[i] >= target.
+// When no entry meets target (more lock asked for than was ever learned), the
+// index of the FIRST maximum learned engagement (argmax). A hardcoded 100 would
+// command the full value for a target the car never learned.
+// An all-zero table yields 0.
+uint8_t lookupLearnCorrectionFactor(const uint8_t *table, uint8_t target);
+
+// Reduce one learn settle window's samples to the value recorded in the table:
+// lower median (a lone pump-overshoot spike or a CAN dropout cannot move it),
+// then held at or above prevRecorded (engagement only rises with CF).
+// n == 0 returns prevRecorded.
+uint8_t learnReduceSamples(const uint8_t *samples, uint8_t n, uint8_t prevRecorded);
+
+// Learn interlock: true when speed (km/h) is at or below learnMaxSpeed. The
+// sweep commands up to full lock, so it is refused in a moving car at start and
+// aborted if the car moves mid-sweep.
+bool learnSpeedOk(uint16_t speedKmh);
+
+// Learn-sweep finalization, called by runLearnSweep under stateMutex.
 // Interrupted sweep (cancel or speed abort): restores the pre-sweep snapshot
-// into table/valid and returns 103 for a speed abort or current_step for a
-// plain cancel. Completed sweep: publishes valid = any non-zero entry and
-// returns 101 (complete) or 102 (complete but no data). Pure apart from the
-// caller-supplied buffers, so the native tests pin the shipped restore logic
-// rather than a mirrored copy (same seam pattern as lpCanActive).
-// True when the learn interlock allows a sweep: speed (km/h) at or below
-// learnMaxSpeed. The sweep commands up to full lock, so it is refused in a
-// moving car at start and aborted if the car moves mid-sweep.
-bool learn_speed_ok(uint16_t speed_kmh);
+// into table/valid and returns 103 for a speed abort or currentStep for a plain
+// cancel. Completed sweep: valid = any non-zero entry, returns 101 (complete)
+// or 102 (complete but no data).
+uint8_t learnFinalize(uint8_t *table, bool *valid,
+                      const uint8_t *backup, bool backupValid,
+                      bool cancelled, bool speedAborted, uint8_t currentStep);
 
-uint8_t learn_finalize(uint8_t* table, bool* valid,
-                       const uint8_t* backup, bool backup_valid,
-                       bool cancelled, bool speed_aborted, uint8_t current_step);
+// Speed-disengage window: true when lock is allowed at this speed (at or above
+// disengageUnder AND at or below disengageAbove; a bound of 0 disables that
+// side). Same test as the two speed bits of lockGateBlocking().
+bool speedDisengageOk(uint16_t speed, uint16_t disengageUnder, uint16_t disengageAbove);
 
-// ESP_14 (0x08A) BR_Vorg_*_Min launch-PWM floor. Shared between the standalone
-// frame generator and the CAN-passthrough edit path so the two never drift.
-// floor_pct is esp14MinFloorPct (0..100); applied_torque is the ESP_14 Max byte
-// already computed for the same frame. Returns 0 when floor_pct is 0 (inherited
-// Min=0). Otherwise the floor is floor_pct% of full command, routed through
-// get_lock_target_adjusted_value (gates to 0 off-throttle/FWD/coast) and clamped
-// strictly below applied_torque so the Haldex keeps modulation headroom.
-uint8_t esp14_min_floor(uint8_t floor_pct, uint8_t applied_torque);
+// Hysteretic form of speedDisengageOk: sharp entry, but once enabled the gate
+// only drops out `hysteresis` units past a bound. hysteresis 0 reduces exactly
+// to speedDisengageOk. Proven by tests, not wired in until tuned on a car.
+bool disengageGateHysteresis(uint16_t speed, uint16_t disengageUnder, uint16_t disengageAbove,
+                             uint16_t hysteresis, bool currentlyEnabled);
 
-// ESP_14 (0x08A) BR_Vorg_*_Max operating-range ceiling. This byte declares how
-// much of the clutch's operating range the ESP permits the Haldex to use - a
-// PERMISSION envelope, not a torque request. Upstream fed it the same
-// CF-attenuated byte as the MOTOR_11 torque request (get_lock_target_adjusted_value),
-// which collapsed the declared ceiling to ~60% (the correction_factor tops out
-// near 60 at full lock), so the Haldex never opened its pump duty past ~60% PWM
-// while stock reached ~80%. This helper decouples the ceiling from the CF
-// translation: it declares the full 0xFE range scaled by the RAW commanded lock
-// fraction (frac_pct = lock_target 0..100), so 30% lock still declares ~30% range
-// (keeping the sane part of the original partial-lock intent) but 100% command
-// declares the FULL range. Gating is caller-supplied via lock_active: pass the
-// same lock gate the rest of the frame uses (lock_enabled() / not FWD / not
-// stock-passthrough) so the ceiling collapses to 0 whenever lock isn't commanded.
-// Returns 0 when lock_active is false. Pure arithmetic given its inputs, so it is
-// host-testable in isolation.
-uint8_t esp14_range_max(uint8_t frac_pct, bool lock_active);
+// Integrating debounce for a force-mode CAN flag: a raw edge must persist for
+// `threshold` consecutive frames before it is accepted. threshold <= 1 accepts
+// every edge at once. `counter` is caller-owned scratch state, one per flag.
+// Proven by tests, not wired in until tuned on a car.
+bool debounceForceFlag(bool raw, bool debounced, uint8_t &counter, uint8_t threshold);
 
-// Speed-disengage gate. Returns true when lock is permitted at the
-// given speed: the vehicle must be at or ABOVE disengage_under AND at or BELOW
-// disengage_above. A bound of 0 disables that side (0 = "no lower/upper cut").
-// This replaces the previous inverted, default-defeated expression:
-//   (under==0) || (speed<=under) || (speed>=above)
-// which was always true because disengage_above defaults to 0 (speed>=0), and
-// which disengaged lock in the wrong band. In v9 every lock path consults it (passive modes, Expert and the
-// force-mode triggers, via lock_enabled()), so a disengage cut-off holds however
-// lock was requested. (Edge v8 let Expert and force modes bypass it.) Pure integer logic, no Arduino
-// symbols, host-testable.
-bool speed_disengage_ok(uint16_t speed, uint16_t disengage_under, uint16_t disengage_above);
+// True when arr[0..count-1] is strictly ascending. The expert map assumes
+// ascending speed and throttle axes; the tune upload rejects axes that fail.
+bool isStrictlyAscendingU16(const uint16_t *arr, uint8_t count);
 
-// Hysteretic (Schmitt-trigger) form of the speed-disengage gate. speed_disengage_ok
-// is a bare comparison with no memory, so a speed resting on disengage_under or
-// disengage_above and dithering by one unit flips the gate every frame - the lock
-// target then hunts 0 <-> target frame-to-frame (see getLockData). This adds a
-// deadband: entry is sharp (identical to speed_disengage_ok), but once enabled the
-// gate only drops out after speed moves `hysteresis` units PAST the bound
-// (speed < disengage_under - hysteresis, or speed > disengage_above + hysteresis).
-// Asymmetric on purpose: engage promptly, be reluctant to disengage, so sensor
-// noise at a steady cruise cannot chatter the clutch. hysteresis 0 reduces exactly
-// to speed_disengage_ok regardless of currently_enabled, so a zero band is a
-// behaviour-preserving no-op. currently_enabled is the gate's previous output.
-// A bound of 0 disables that side (no cut), matching speed_disengage_ok. The band
-// width is a bench-tuned calibration against real speed-signal noise, so this seam
-// is proven here but left unwired into getLockData until it can be tuned on the car.
-// Pure integer logic, no Arduino symbols, host-testable.
-bool disengage_gate_hysteresis(uint16_t speed, uint16_t disengage_under, uint16_t disengage_above,
-                               uint16_t hysteresis, bool currently_enabled);
+// True only when a WPA2-length AP password (>= 8 chars) is set. Until then the
+// AP is open, the dashboard forces the first-run password page, and analyzer
+// CAN injection is refused.
+bool wifiPasswordProvisioned(const char *apPw);
 
-// Integrating debounce for a force-mode CAN flag (TC/ESP "passiv", hazard lights,
-// external button). Today these are read with a bare bitRead every chassis frame
-// (OpenHaldexC6_can.cpp:335/355/385/443) with no memory, so a single-frame edge -
-// a one-frame ESP "passiv" blip, a stray hazard bit - flips force mode for exactly
-// as long as the source bit is set, and (with the release ramp off, the default)
-// snaps the lock target for that cycle unfiltered. This requires a raw edge to
-// persist for `threshold` consecutive frames before it is accepted; a shorter blip
-// is rejected and the debounced state holds. `counter` is caller-owned scratch
-// state (one per flag) counting consecutive frames the raw bit has disagreed with
-// the debounced state; it is reset to 0 whenever raw agrees, so a blip must be
-// sustained, not merely cumulative. threshold <= 1 accepts every edge immediately,
-// reducing exactly to today's undebounced bitRead, so wiring this in with a default
-// threshold of 0 is a behaviour-preserving no-op. The frame count needed to reject
-// real-world bus noise without adding felt latency to a genuine ESP/hazard event is
-// a bench-tuned calibration, so this seam is proven here but left unwired until it
-// can be tuned on the car. Pure boolean/counter logic, no Arduino/TWAI symbols,
-// host-testable.
-bool debounce_force_flag(bool raw, bool debounced, uint8_t &counter, uint8_t threshold);
+// True when a request path is a phone-OS connectivity probe (Android
+// generate_204, Apple hotspot-detect, Windows NCSI, Firefox canonical). The web
+// server answers these with a bare 404 so the phone keeps its own mobile data.
+// Case- and query-string-insensitive. Null path returns false.
+bool isCaptiveProbe(const char *path);
 
-// True when arr[0..count-1] is strictly ascending (each element greater than the
-// previous). The expert 2D map (get_expert_lock_target) assumes ascending speed
-// and throttle axes; a non-monotonic axis makes the interpolation bracket search
-// pick the wrong pair and silently mis-interpolate. tuneIncoming rejects a tune
-// whose axes fail this. count 0 or 1 is vacuously ascending. Pure, host-testable.
-bool is_strictly_ascending_u16(const uint16_t* arr, uint8_t count);
+// CAN bus-health predicates ((alerts & mask) != 0) behind isBusFailure and the
+// bus-off restart (twai_start_v2).
+bool canAlertsIndicateFailure(uint32_t alerts, uint32_t failureMask);
+bool canAlertsIndicateRecovered(uint32_t alerts, uint32_t recoveredMask);
 
-// Auth policy. The WiFi AP password is the single auth boundary: anyone who can
-// reach the web server or analyzer port has already joined the WPA2-protected AP.
-//
-// wifi_password_provisioned: true only when a WPA2-length AP password (>= 8
-// chars) is set. Until then the AP runs open and the dashboard forces the
-// first-run password page. This same predicate gates the fail-closed
-// analyzer-injection policy: host->device CAN transmit on the analyzer port is
-// authorized only when the AP is protected; passive sniffing is unaffected.
-// Pure pointer logic, no Arduino/NVS/TWAI symbols, so the decision lives in one
-// host-tested place.
-bool wifi_password_provisioned(const char* ap_pw);
+// External diagnostic tool detection (auto-pause of our own polling).
+// isExternalDiagRequestId: 0x7DF or 0x700-0x71F seen inbound on the chassis bus.
+// externalDiagStamp: millis() for storage with 0 kept as "never seen".
+// externalDiagActive: a tester was seen within timeoutMs (wrap-safe).
+bool isExternalDiagRequestId(uint32_t canId);
+uint32_t externalDiagStamp(uint32_t nowMs);
+bool externalDiagActive(uint32_t lastSeenMs, uint32_t nowMs, uint32_t timeoutMs);
 
-// is_captive_probe: true when a request path is one of the well-known phone-OS
-// "is there internet on this WiFi?" connectivity checks (Android generate_204,
-// Apple hotspot-detect, Windows NCSI/connecttest, Firefox canonical). The device
-// is an offline car AP with no uplink, so the web server answers these with a
-// bare 404 (no 204, no redirect) to signal "no internet, not a captive portal",
-// which lets the phone keep its own cellular data alive for messages/calls/OTA
-// downloads instead of routing everything through us and going dark. Case- and
-// query-string-insensitive path match; pure const char* logic so the URL set is
-// host-tested in one place. Null path returns false.
-bool is_captive_probe(const char* path);
-
-// Pure CAN bus-health predicates. Plain arithmetic ((alerts & mask) != 0), no
-// TWAI driver symbols, so the always-on failure/recovery decision that drives
-// isBusFailure is host-testable. can_alerts_indicate_failure: true when any
-// failure bit is set. can_alerts_indicate_recovered: true when a bus that went
-// off has finished recovery and can be restarted with twai_start_v2.
-bool can_alerts_indicate_failure(uint32_t alerts, uint32_t failure_mask);
-bool can_alerts_indicate_recovered(uint32_t alerts, uint32_t recovered_mask);
-
-// External-diagnostic-tool detection. Pure integer logic, no Arduino/TWAI
-// symbols, so the auto-pause decision that keeps our UDS polling off a busy
-// diagnostic bus is host-testable.
-// is_external_diag_request_id: true when a chassis-bus (Bus 0) CAN id is an
-// ISO/VAG diagnostic tester request - 0x7DF (OBD-II functional request) or the
-// 0x700-0x71F physical-tester range. Our own UDS polling transmits on Bus 1, so
-// any of these seen inbound on Bus 0 means a real scan tool (VCDS/ODIS/OBD) is
-// on the bus. TP2.0 setup id 0x200 is deliberately excluded: this fork does not
-// run TP2.0, and 0x200 sits in the normal MQB broadcast-data id region where it
-// would false-trigger.
-bool is_external_diag_request_id(uint32_t can_id);
-// external_diag_stamp: normalize a millis() reading for storage so 0 stays
-// reserved as the "never seen" sentinel. millis() legitimately returns 0 at boot
-// and at every 32-bit rollover; a raw 0 stored as last_seen would be misread as
-// "never seen". Maps only the single 0 tick to 1 (<=1 ms error); all other
-// values pass through. The stamp site must use this before writing last_seen_ms.
-uint32_t external_diag_stamp(uint32_t now_ms);
-// external_diag_active: true while a tester was seen within timeout_ms.
-// last_seen_ms == 0 means never seen (never a real stamp - see external_diag_stamp).
-// Uses wrap-safe unsigned subtraction so it survives the millis() rollover.
-bool external_diag_active(uint32_t last_seen_ms, uint32_t now_ms, uint32_t timeout_ms);
-
-// NVS init policy. Pure decision over two booleans - no Arduino/NVS symbols -
-// so the readEEP first-run/migrate/seed branch lives in one host-testable place.
-// Given whether the canonical namespace is already seeded and whether the
-// de-facto legacy namespace still holds a previous device's data:
-//   * new_ns_seeded            -> EEP_LOAD_EXISTING (normal run, just load)
-//   * legacy data, not seeded  -> EEP_MIGRATE_LEGACY (copy legacy -> new, mark seeded)
-//   * neither                  -> EEP_SEED_DEFAULTS  (first ever run, write defaults)
+// NVS init policy for readEEP:
+//   seeded                    -> EEP_LOAD_EXISTING
+//   legacy data, not seeded   -> EEP_MIGRATE_LEGACY
+//   neither                   -> EEP_SEED_DEFAULTS
 enum EepInitAction { EEP_LOAD_EXISTING, EEP_MIGRATE_LEGACY, EEP_SEED_DEFAULTS };
-EepInitAction eeprom_init_action(bool new_ns_seeded, bool legacy_ns_has_data);
+EepInitAction eepromInitAction(bool newNsSeeded, bool legacyNsHasData);
 
-// mode_from_last_mode: the boot-time mapping from the persisted lastMode byte to
-// the runtime drive-mode enum. Valid stored values are 0..5 (Stock/FWD/5050/
-// 6040/7525/Expert); anything else (notably a haldexGeneration number like 41/50/
-// 51 that a bug once wrote into lastMode) falls back to MODE_FWD. Extracted as a
-// pure seam so a host test proves generation-namespace values can never be
-// mistaken for a valid drive mode. Pure logic, no Arduino/NVS symbols.
-openhaldex_mode_t mode_from_last_mode(uint8_t last_mode);
+// Boot-time mapping from the saved lastMode byte to the drive mode. Valid
+// values are 0..5; anything else (a generation number a past bug wrote there)
+// falls back to MODE_FWD.
+openHaldexMode_t modeFromLastMode(uint8_t lastMode);
 
-// last_mode_after_generation_change: the drive mode that must remain stored when
-// the haldex generation is changed in Settings. Generation (1/2/4/41/50/51) and
-// drive mode (0..5) are separate namespaces; setting the generation must NOT
-// touch the stored mode. This seam returns current_last_mode unchanged, and
-// settingsIncoming() assigns lastMode through it - so re-introducing the old
-// `lastMode = generation` corruption breaks a host test rather than shipping
-// silently. Pure logic, no Arduino/NVS symbols.
-uint8_t last_mode_after_generation_change(uint8_t current_last_mode, int generation);
+// The drive mode that must stay saved when the generation changes: always the
+// current one. Generation and mode are separate; this pins it in a test.
+uint8_t lastModeAfterGenerationChange(uint8_t currentLastMode, int generation);
 
-// HTTP request-body buffer ownership, extracted from parseJSON so the
-// malloc-owned single-block contract that ESPAsyncWebServer frees with plain
-// free() can be host-tested. Both reference only <cstdlib>/<cstring>, no
-// Arduino/Async symbols, so they compile and test under env:native.
-//
-// http_body_alloc: returns a malloc(total + 1) block, fully zero-filled with a
-// NUL guaranteed at index `total`. Returns nullptr when total == 0 or malloc
-// fails, so the caller can fall through to its empty-body path. One allocation,
-// released by a single plain free().
-char* http_body_alloc(size_t total);
+// HTTP request-body buffer ownership (ESPAsyncWebServer frees _tempObject with
+// plain free()). httpBodyAlloc: one zero-filled malloc(total + 1) block with a
+// NUL at `total`; nullptr for total 0, SIZE_MAX or a failed malloc.
+// httpBodyWriteChunk: bounds-checked copy that never writes past `total`.
+char *httpBodyAlloc(size_t total);
+void httpBodyWriteChunk(char *buf, const uint8_t *data, size_t len, size_t index, size_t total);
 
-// http_body_write_chunk: bounds-checked copy of `len` bytes from `data` into
-// `buf` at offset `index`, never writing past `total` (the NUL guard at `total`
-// is preserved). No-ops when buf is null, data is null, index >= total, or len
-// is zero; a chunk that would overrun `total` is truncated to fit.
-void http_body_write_chunk(char* buf, const uint8_t* data, size_t len, size_t index, size_t total);
+// ---- Gen5 (MQB) Haldex UDS live data ----------------------------------------
+// udsParseSfRdbi: parse an ISO-TP single-frame positive ReadDataByIdentifier
+// response for `did`. Returns the number of data bytes copied to `out`, or -1
+// for anything else (not a single frame, declared length longer than the
+// frame, negative response, other service or DID, too big for outCap).
+int udsParseSfRdbi(const uint8_t *data, uint8_t dlc, uint16_t did, uint8_t *out, uint8_t outCap);
 
-// ---- Gen5 (MQB) Haldex UDS live data ---------------------------------------
-// Wire format and per-DID scaling recovered from the upstream V8.00.2 binary and
-// confirmed against the author's V8.00.2 source. Both functions are pure
-// byte/float arithmetic (no TWAI/Arduino symbols), so the decode feeding the
-// dashboard live-data card is host-testable.
-//
-// uds_parse_sf_rdbi: parse an ISO-TP single-frame positive ReadDataByIdentifier
-// response for `did` out of a raw CAN payload. Returns the number of data bytes
-// (those after the 62 <DID_hi> <DID_lo> header) copied into `out`, or -1 when the
-// frame is anything else: not a single frame, a declared length the frame does
-// not actually carry, a negative response, a different service or DID, or more
-// data than `out_cap` can hold. All poller responses are single frames.
-int uds_parse_sf_rdbi(const uint8_t *data, uint8_t dlc, uint16_t did, uint8_t *out, uint8_t out_cap);
+// udsScaleMqbDid: per-DID raw -> value scaling, as decoded in V11.00.10 from
+// the units' own firmware (see udsDecodeDID in UDS.cpp). Returns false for a
+// short payload or an unknown DID, leaving `out` untouched.
+bool udsScaleMqbDid(uint16_t did, const uint8_t *payload, uint8_t len, float &out);
 
-// uds_scale_mqb_did: apply the per-DID raw->engineering-value scaling. The u16
-// byte order is mixed per DID, matching the upstream poller: temperatures
-// (0x2BF1, 0x2BE4) and clutch voltage (0x2BE9, x 0.1 V) are little-endian, clutch
-// current (0x2BE6, x 0.001 A) is big-endian. Returns false for a short payload or an unknown DID, leaving `out`
-// untouched.
-bool uds_scale_mqb_did(uint16_t did, const uint8_t *payload, uint8_t len, float &out);
-
-// uds_temp_plausible: true when a decoded Haldex temperature is within a
-// physically possible band (-40..150 degC). The 0x2BE4/0x2BF1 scale is an
-// unvalidated disassembled guess that reads an impossible ~160 degC on the fin
-// under load; callers null the display when this returns false rather than
-// showing a value the hardware cannot produce.
-bool uds_temp_plausible(float degC);
+// udsTempPlausible: true when a decoded Haldex temperature is in -40..150 degC.
+bool udsTempPlausible(float degC);

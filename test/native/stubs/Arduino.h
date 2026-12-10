@@ -27,8 +27,10 @@ typedef bool     boolean;
 #define constrain(amt, low, high) ((amt) < (low) ? (low) : ((amt) > (high) ? (high) : (amt)))
 #endif
 
-// Minimal millis() so any timing reference resolves on the host.
-static inline unsigned long millis() { return 0UL; }
+// Host clock. millis() returns stubMillisNow, which tests may set to step time
+// (Expert PT hold, ramps). Starts at 0.
+inline unsigned long stubMillisNow = 0;
+static inline unsigned long millis() { return stubMillisNow; }
 static inline unsigned long micros() { return 0UL; }
 static inline void delay(unsigned long) {}
 

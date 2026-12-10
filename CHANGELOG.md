@@ -2,12 +2,137 @@
 
 All notable changes to OpenHaldex Edge are listed here.
 
-Edge is a fork of Forbes Automotive's OpenHaldex-C6. From v9.01.0 it is built on
-upstream V9.00.6 plus the pull requests merged before it. The v8.00.x entries
-further down are the earlier Edge line, built on upstream V8.00.2; they stay as
-history. Upstream's own features are Forbes's work and the credited pull request
-authors', so they are listed once under v9.01.0 and not repeated version by
-version.
+Edge is a fork of Forbes Automotive's OpenHaldex-C6. From v11.01.0 it is built on
+upstream V11.00.18; the v9.01.0 line was built on upstream V9.00.6 and the v8.00.x
+entries further down on upstream V8.00.2. The older entries stay as history.
+Upstream's own features are Forbes's work and the credited pull request authors',
+so they are listed once, under the Edge version that brought them in, and not
+repeated version by version.
+
+---
+
+## v11.01.0-beta1 - 2026-12-10
+
+> Merges Forbes's V11.00.18: Volvo, SAAB, Ford Kuga and Land Rover generations, the V11 lock path, fault codes, drive mode force and Expert PT cells. OTA from beta3. Run Learn again after updating.
+
+### Updating
+
+v9.01.0-beta3 to v11.01.0-beta1 is an OTA update. The partition table (`src/partitions_4mb.csv`) is unchanged and settings are kept. Install it from the Update tab, which writes the web UI first and then the firmware, or give Update from a File the merged image.
+
+On the first boot the five one-off upgrades from upstream V11 run once (`v11Mig`, `v1104G1`, `v1104Gx`, `lp1127`, `p1oem16`). Saved frame block choices move to V11's defaults: a mask still on an old default takes the new one, the blocks V11 needs to set the lock are switched on, and a VAQ keeps its saved OEM mask. The learn table is cleared on Gen1, Gen2, Gen4, 0CQ, 0AY and VAQ, so run Learn Haldex again before you use a lock mode. A GM Gen4 keeps its table. A unit still on the Audi TT Mk3 geometry moves to its generation's default car; geometry you typed in is kept.
+
+The home WiFi bridge can no longer join a WPA3-only router. WPA2 and mixed WPA2/WPA3 routers still work. This is the cost of the smaller Espressif libraries that the V11 firmware needs to fit (see Changed).
+
+The first page load after the update fetches the new web UI shell, because the service worker cache name now follows the firmware version.
+
+Nothing in v11.01.0 has been tested by Edge on a bench or in a car yet: it compiles and the 356 native tests pass.
+
+From Edge v8, or from an upstream build older than V9.00.5, the first flash is still over USB, as described under v9.01.0-beta1.
+
+### Added
+
+From upstream V9.00.7 to V11.00.18 (Forbes Automotive, with pull requests from Luca C). Upstream marks many of these as bench-tested only or not yet tested on a car; that status is given where it applies.
+
+New cars:
+
+- **Volvo and SAAB.** Volvo P2 pre-facelift (21) and facelift (3), Volvo P1 S40 / V50 (31), Volvo P3 (43), SAAB 9-3 XWD (44) and the Volvo Gen5 SPC unit (53). Most are early and Standalone only. Upstream proved the P3 on a bench unit in Standalone and OEM mode, and the P1's normal-mode lock inputs (V11.00.16) still wait for a car test.
+- **CAN speed follows the generation.** The pre-facelift P2 runs both buses at 250 kbit/s. Changing to or from it saves the generation and restarts the controller (V10.00.0).
+- **Ford Kuga Mk1 (45).** Driven through the unit's own torque strategy (V11.00.11, V11.00.15). Upstream's bench unit never built pressure, so proportional lock is not confirmed.
+- **Land Rover Freelander 2 / Evoque (46).** Built from the unit's own firmware with no car log yet. Upstream lists it as untested (V11.00.13).
+- **Chassis signals on non-VW cars.** Speed, throttle, rpm, brake and handbrake are read on the GM and Ford generations, and on the Volvos and the SAAB where the decode is known, so Expert mode and the speed and throttle limits work there (V10.00.0 onwards).
+
+Lock control:
+
+- **V11 lock path.** Every generation's lock request was rebuilt from what the OEM unit's code reads (V11.00.0, traced again in V11.00.13 and V11.00.15). A 100% request sends each unit's own full-lock value. Upstream found that its V9 code sent the clutch-open byte to a Gen4 asked for full lock.
+- **One rule for frame blocks.** A block that is on sends the Haldex our whole frame for that ID and holds the car's copy back. A block that is off passes the car's frame untouched. The rule is the same in OEM and Standalone mode (V11.00.7), and blocks a unit needs cannot be switched off (V11.00.14, V11.00.15).
+- **Stock passthrough on every generation.** The brake and handbrake follow edits no longer touch the car's frames in Stock or in an Expert PT area (V11.00.13).
+- **Follow ABS.** On by default: the clutch opens while the ABS is braking. Follow Handbrake also opens the clutch while the handbrake is on, and the invert options flip only the input wire (V11.00.0).
+- **Drive mode force (MQB).** The car's drive mode select can force a mode on the 0CQ, the 0AY on MQB and the VAQ, read from Charisma_07 or Charisma_01, with profile numbers from jilleb/MQB-FPA (V10.00.1). Upstream checked the reading against its logs and has not driven the forcing on a car.
+- **Lock gate reasons.** When a speed, throttle, handbrake or ABS gate holds lock at 0%, the dashboard names the setting (V10.00.2, Luca C, PR #54).
+- **Expert PT cells.** A PT cell hands that area of the map back to the car's own Haldex strategy, as Stock does. In Edge you select cells and press PT. In Standalone a PT cell asks for 0% (V11.00.12, requested by Jakub).
+- **Drag editing.** Hold a point on the lock map surface or the steering curve and slide it. Restore buttons and an Unsaved changes marker came with it (V11.00.12).
+- **Steering throttle override.** Off by default. Above a pedal threshold the steering scale gives the lock back, for rally use (V11.00.6).
+- **Long Learn rebuilt.** It first proves the unit reaches full lock with every frame ours, then swaps each block to the car's frame one at a time, and finds and holds back up to four unknown car IDs that cut the lock (V11.00.7).
+- **Learn in any mode.** Learn runs with the ignition on in Stock, FWD or a lock mode, and Long Learn runs in Stock (V11.00.15).
+- **Learn table cleared on a generation change** from the web UI or a gauge, since the table belongs to the unit it was learned on (V11.00.14).
+
+Diagnostics:
+
+- **Fault codes.** Read and clear the Haldex module's codes on the Diagnostics tab: UDS on the 0CQ, 0AY, VAQ, Volvo SPC and Land Rover, KWP2000 over TP2.0 on Gen2 and Gen4, Volvo D2 on the P2, P3 and P1, and Ford KWP2000 on the Kuga (V11.00.5 to V11.00.18). Upstream proved it on a Volvo P3 bench unit; the VAG readers have not been run against a module yet.
+- **Live diagnostics relabelled from the units' firmware** (V11.00.10). Gen5 shows two module temperature sensors, the clutch torque applied and the axle speed difference. Gen4 adds pump duty and current. Gen2 reads the measured oil pressure and logs in to the pump and valve groups; the login fix in V11.00.17 is not car-tested. The Kuga and the Volvos have their own readouts.
+- **Engine temperatures.** Coolant and oil temperature tiles on the PQ and MQB cars (V11.00.4, V11.00.16).
+- **Faster live data.** Live Data Refresh updates the live tiles, the gauge and the lock graph up to 10 times a second from the new `/api/live` (V11.00.4).
+- **Haldex warnings.** Each generation's health bits are decoded, and a Haldex Warning card names what the unit reports, such as limp or over-temperature (V11.00.0). The Haldex state legend reads the state byte as a number (V10.00.1).
+- **CAN Test.** The IDs each bus receives, and a loop test with the two CAN ports wired together (V11.00.12).
+- **Bench self-test.** Hold the mode button while powering up: the LED steps through its colours, then runs the CAN loop test once a second (V11.00.18).
+
+Gauges and tools:
+
+- **CAN relay to gauges.** The car's frames can be relayed over ESP-NOW to a can2gauge (V9.00.7). Upstream had not tested it on hardware.
+- **Gauge commands.** A gauge can also switch Standalone and Use CAN if Available (V11.00.5).
+- **Fuller backup.** The backup file carries every generation's frame blocks, the held-back IDs and the learn table through `/api/backup`, and an import checks each step (V11.00.14).
+- **Vehicle geometry per generation.** Each generation has a default car, with a button to go back to it (V11.00.14).
+- **Release fit check.** The Update tab hides releases that cannot fit this flash layout (V10.00.2).
+- **`tools/can_capture.py`.** Records and compares CAN traffic from a laptop through the analyzer (Luca C, PR #60).
+- **Installation & Assembly Manual** in `docs/` (Markdown and PDF), with the 8-pin and 6-pin harness drawings and the V3 enclosure files. <!-- deslop-ignore -->
+- **Serial lab bench commands.** `FAULTS` and `FAULTSCLR`, 32 `TXADD` slots with counters, `TXMUTE`, and the `MON` / `TX` raw frame bridge (V11.00.5 to V11.00.18).
+
+### Changed
+
+- A 100% request on a unit with a learn table sends the unit's full-lock value. Below 100%, Edge keeps its table lookup, which picks the first correction factor that reaches the table's highest engagement.
+- Espressif's libraries are rebuilt smaller through `custom_sdkconfig` (upstream V11.00.1 and V11.00.2): no library log text, no crash dump and no WPA3 support. With all of V11 merged the app uses 1,521,572 bytes, 82.9% of the 0x1C0000 slot, against 1,714,022 bytes (93.4%) for v9.01.0-beta3. The build has its own PlatformIO core folder (`C:/.platformio-openhaldex`), and the first build there rebuilds the libraries once, which takes a while.
+- The CAN interrupt runs from IRAM, so a settings save or an update no longer drops frames, and upstream's queues of 256 transmit and 512 receive frames replace Edge's 64 and 128 (V11.00.6).
+- The web UI image stores the UI script gzipped as `ui.js.gz`, next to a small plain `app.js` and a plain `index.html`, so v9 firmware still accepts the image during the guided update. The packed web UI is 228,693 bytes and the image fits the unchanged 0x70000 LittleFS partition.
+- Analyzer Mode (SavvyCAN) no longer switches the controller off. The chosen mode keeps running, and the frames sent to the Haldex are logged next to its replies (V11.00.18). Pick Stock for a stock capture. The 0x6B0 broadcast still stops in Analyzer Mode.
+- The 0x6B0 broadcast goes out only with Broadcast over CAN on and the Haldex heard in the last 5 seconds, so it no longer keeps a parked car awake (V11.00.2, Luca C, PR #56).
+- An update checks that the car is safe once at the start and again before the restart, and the mode no longer blocks it; the update switches to Stock itself (V11.00.2, Luca C, PR #57, and V11.00.12).
+- Gen5 live data uses upstream's scaling: fin temperature offset 22757, pump current less the unit's fixed 5 mA, and pump voltage (0x2BE9) as one byte x 0.1 V. That replaces the little-endian 0x2BE9 reading from v9.01.0-beta2. Edge's stricter frame length check stays in front of the decode.
+- Map slots store the Expert PT cells. A slot saved before this release loads with no PT cells.
+- Restoring a backup file made before V11 leaves the frame blocks as the unit has them, and the import result says so. Replaying the old V9 defaults would switch the 0CQ ESP_19 and Gen4 Bremse_3 blocks back on, which V11 turned off for the units' clutch temperature models.
+- The release ramp set through upstream's %/s key (Bluetooth and upstream backup files) is capped at 1000 ms like the millisecond setting, and 500 %/s or more means an instant release, so reading the value and writing it back keeps an instant release instant.
+- `/api/tune` and map slot saves answer 400 for a cell or axis that is not a whole number, and refuse lock values above 100 (upstream clamps them).
+- `tools/openhaldex_config.py` can sign in for use over the home network, restores the ramps through Edge's millisecond keys, and carries the steering taper, throttle override, engage ramp and slip speed keys. Map slots stay out of the tool.
+- The README and THIRD_PARTY_NOTICES are brought up to V11, with the MQB-FPA credit.
+- The native test suite has 356 tests, with new tests for the V11 lock request of every VAG unit.
+
+### Fixed
+
+From upstream (Forbes Automotive):
+
+- Uptime past 24.8 days no longer turns the CAN health flags off (V11.00.7).
+- The external button's Hold: Force Mode ends when the button is released (V11.00.8).
+- A unit set up from blank flash no longer saves generation 0, and a unit already on 0 repairs itself at boot (V11.00.16).
+- Gen1 in OEM mode is no longer capped near 41% lock when parked (V11.00.4).
+- The UDS poller reconnects after a generation change or a dropped session (V11.00.8).
+- Analyzer frames with a length code of 9 to 15 no longer overrun the buffers (V11.00.8).
+- The Volvo P3 chassis decode runs, so Follow Brake, Follow ABS and the speed and throttle limits act on it (V11.00.8).
+
+Found and fixed by Edge during the merge:
+
+- The serial lab `GEN` command is refused while the car is moving and clears the learn table, as the web UI and gauge paths do.
+- Serial lab `CF OFF` during a Learn can no longer get the unfinished table saved as invalid.
+- Learn and Long Learn hold off low power while they run.
+- The chassis bus stall reboot waits while an OTA upload is running.
+- Analyzer injection is decided per client connection, so a later serial session cannot widen what a WiFi client was allowed.
+- A unit moving from stock upstream V11 firmware runs the one-off upgrades once only. The upgrade flags are written after the upgraded settings are saved, and the Gen2 login memory comes across too.
+
+### Removed
+
+- The 0CQ Launch PWM floor setting (`esp14MinFloorPct`): the Calibrate slider, the API field, the saved key, the backup key and the serial lab `FLOOR` command. Since upstream V11.00.0 the 0CQ ESP_14 request sends Min equal to Max, an exact request, so no frame reads the floor any more. The old saved value stays in flash unused, and a backup file that carries it imports with the key ignored.
+- Edge's Long Learn tolerance compare and noise floor, replaced by upstream's V11.00.7 Long Learn.
+
+### Kept from Edge
+
+One state mutex around shared state, now also held by the V11 frame builders and lock path. The Learn and Long Learn speed interlock (refused above 5 km/h, and stopped above 5 km/h even with the chassis bus gone), the table restore on abort, and the median sample reduction. CAN stall recovery, 250 ms receive timeouts, CAN controllers that are never power-gated, and automatic light sleep off. The web access rules: forced AP password, sign-in over the home network, checks in the body handler, body limits and the first-run setup page. One settings store (`openhaldex`), with a stock upstream unit migrated once. One-file OTA with Edge's feed and release channels. Bench Mode that switches itself off once CAN is seen. The bare 404 for phone connectivity probes. The release build with debug output off. Engage and release ramps in milliseconds, map slots, and Edge's web UI with upstream's new cards ported into it.
+
+### Not taken
+
+Forbes's `Releases/` folder (Edge publishes through tagged GitHub releases and the `ota` branch feed), the Discord workflow, and upstream's UI themes. The "Release source" switch on the Update tab is not ported: it would let a unit install Forbes's official firmware, which reads its settings from a different store (`broadcastOpen`), so a unit switched across would start on defaults, or on whatever an older official install left there.
+
+### Notes
+
+- The serial lab raw frame commands (`TX`, `TX0`, `TXADD`, `OVR`, `TXMUTE`, `MON`) are as upstream has them and are not limited in release builds or while the car moves.
+- `include/OpenHaldexC6_ver.h` has the V11.01.0 block.
 
 ---
 

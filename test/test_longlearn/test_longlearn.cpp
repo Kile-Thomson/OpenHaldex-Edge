@@ -1,6 +1,10 @@
-// Tests for the Long Learn comparison seams and the Danger Zone ceiling
-// (src/OpenHaldexC6_Calculations.cpp): ll_compare_points, ll_compare_curves,
-// ll_judge and bpk_effective_ceiling_nm.
+// Tests for the Long Learn seams and the Danger Zone ceiling
+// (src/OpenHaldexC6_Calculations.cpp): scoreLearnTable (V11.00.7 smoothness
+// score), longLearnStopIfMoving and startLongLearn refusals (Edge speed
+// interlock), and bpkEffectiveCeilingNm.
+//
+// The old ll_compare_points / ll_compare_curves / ll_judge tests were removed:
+// upstream V11.00.7 rebuilt Long Learn and that logic no longer exists.
 
 #include <unity.h>
 #include <cstdint>
@@ -8,107 +12,256 @@
 
 #include <OpenHaldexC6_Calculations.h>
 
-void setUp(void) {}
+static void resetLongLearn(void)
+{
+  longLearnActive = false;
+  longLearnCancel = false;
+  longLearnMoved = false;
+  haldexLearnActive = false;
+  haldexLearnCancel = false;
+  hasCANChassis = false;
+  receivedVehicleSpeed = 0;
+  haldexGeneration = 4;
+}
+
+void setUp(void) { resetLongLearn(); }
 void tearDown(void) {}
 
-void test_points_equal_reads_have_no_deviation(void)
-{
-  const uint8_t a[LL_NPTS] = {10, 30, 60, 100};
-  uint8_t dev = 99;
-  int8_t md = 99;
-  ll_compare_points(a, a, dev, md);
-  TEST_ASSERT_EQUAL_UINT8(0, dev);
-  TEST_ASSERT_EQUAL_INT8(0, md);
-}
+// ---- scoreLearnTable --------------------------------------------------------
 
-void test_points_report_worst_point_and_direction(void)
+void test_score_linear_table_is_smooth_full_score(void)
 {
-  const uint8_t ref[LL_NPTS] = {10, 30, 60, 100};
-  const uint8_t low[LL_NPTS] = {10, 20, 50, 100}; // -10, -10 at two points
-  uint8_t dev = 0;
-  int8_t md = 0;
-  ll_compare_points(low, ref, dev, md);
-  TEST_ASSERT_EQUAL_UINT8(10, dev);
-  TEST_ASSERT_EQUAL_INT8(-5, md); // -20 / 4
-  const uint8_t high[LL_NPTS] = {10, 30, 70, 100};
-  ll_compare_points(high, ref, dev, md);
-  TEST_ASSERT_EQUAL_UINT8(10, dev);
-  TEST_ASSERT_TRUE(md > 0);
-}
-
-void test_curves_worst_deviation_and_mean(void)
-{
-  uint8_t ref[101], t[101];
-  memset(ref, 50, sizeof(ref));
-  memcpy(t, ref, sizeof(t));
-  uint8_t dev = 0;
-  int8_t md = 0;
-  ll_compare_curves(t, ref, dev, md);
-  TEST_ASSERT_EQUAL_UINT8(0, dev);
-  t[40] = 30; // one dip of 20
-  ll_compare_curves(t, ref, dev, md);
-  TEST_ASSERT_EQUAL_UINT8(20, dev);
-  TEST_ASSERT_EQUAL_INT8(0, md); // -20 / 101 truncates to 0
+  uint8_t t[101];
   for (int i = 0; i <= 100; i++)
-    t[i] = 20; // whole curve 30 lower
-  ll_compare_curves(t, ref, dev, md);
-  TEST_ASSERT_EQUAL_UINT8(30, dev);
-  TEST_ASSERT_EQUAL_INT8(-30, md);
+    t[i] = (uint8_t)i;
+  LearnScore s;
+  scoreLearnTable(t, s);
+  TEST_ASSERT_EQUAL_UINT8(100, s.reach);
+  TEST_ASSERT_EQUAL_UINT8(1, s.engageCF);
+  TEST_ASSERT_EQUAL_UINT8(1, s.engageJump);
+  TEST_ASSERT_EQUAL_UINT8(1, s.maxStep);
+  TEST_ASSERT_TRUE(s.smooth);
+  TEST_ASSERT_EQUAL_UINT8(100, s.score);
 }
 
-void test_judge_within_tolerance_is_removed(void)
+void test_score_never_engaged_scores_zero(void)
 {
-  TEST_ASSERT_EQUAL_UINT8(LLB_REMOVED, ll_judge(true, 4, 0, 4));
-  TEST_ASSERT_EQUAL_UINT8(LLB_REMOVED, ll_judge(true, 0, -3, 4));
+  uint8_t t[101];
+  memset(t, 0, sizeof(t));
+  LearnScore s;
+  scoreLearnTable(t, s);
+  TEST_ASSERT_EQUAL_UINT8(0, s.reach);
+  TEST_ASSERT_EQUAL_UINT8(101, s.engageCF);
+  TEST_ASSERT_EQUAL_UINT8(0, s.engageJump);
+  TEST_ASSERT_EQUAL_UINT8(0, s.maxStep);
+  TEST_ASSERT_FALSE(s.smooth);
+  TEST_ASSERT_EQUAL_UINT8(0, s.score);
 }
 
-void test_judge_lower_or_not_smooth_is_needed(void)
+void test_score_first_engage_jump_is_allowed(void)
 {
-  TEST_ASSERT_EQUAL_UINT8(LLB_NEEDED, ll_judge(true, 5, -2, 4));
-  TEST_ASSERT_EQUAL_UINT8(LLB_NEEDED, ll_judge(true, 5, 0, 4));
-  TEST_ASSERT_EQUAL_UINT8_MESSAGE(LLB_NEEDED, ll_judge(false, 0, 0, 4), "lost smoothness");
+  // 0 up to CF 29, then 30 at CF 30 and +1 per step: the first jump is not a step.
+  uint8_t t[101];
+  for (int i = 0; i <= 100; i++)
+    t[i] = (uint8_t)(i < 30 ? 0 : i);
+  LearnScore s;
+  scoreLearnTable(t, s);
+  TEST_ASSERT_EQUAL_UINT8(30, s.engageCF);
+  TEST_ASSERT_EQUAL_UINT8(30, s.engageJump);
+  TEST_ASSERT_EQUAL_UINT8(1, s.maxStep);
+  TEST_ASSERT_TRUE(s.smooth);
+  TEST_ASSERT_EQUAL_UINT8(95, s.score); // 100 - (30 - 20) / 2
 }
 
-void test_judge_higher_without_it_is_harmful(void)
+void test_score_big_step_after_engage_is_not_smooth(void)
 {
-  TEST_ASSERT_EQUAL_UINT8(LLB_HARMFUL, ll_judge(true, 12, 6, 4));
+  // Climbs 1 per CF to 49, then jumps to 70 at CF 50 (step 21 > LL_STEP_MAX).
+  uint8_t t[101];
+  for (int i = 0; i <= 100; i++)
+  {
+    int v = (i < 50) ? i : i + 20;
+    t[i] = (uint8_t)(v > 100 ? 100 : v);
+  }
+  LearnScore s;
+  scoreLearnTable(t, s);
+  TEST_ASSERT_EQUAL_UINT8(21, s.maxStep);
+  TEST_ASSERT_FALSE(s.smooth);
+  TEST_ASSERT_EQUAL_UINT8(28, s.score); // 100 - 4 x (21 - 3)
 }
 
-void test_judge_wide_noise_tolerance_widens_the_removed_band(void)
+void test_score_step_at_limit_is_smooth(void)
 {
-  // Same read: harmful at the default threshold, no effect once the measured
-  // reference noise raised the threshold to 10.
-  TEST_ASSERT_EQUAL_UINT8(LLB_HARMFUL, ll_judge(true, 8, 3, LL_TOLERANCE));
-  TEST_ASSERT_EQUAL_UINT8(LLB_REMOVED, ll_judge(true, 8, 3, 10));
+  // A single step of exactly LL_STEP_MAX still passes.
+  uint8_t t[101];
+  for (int i = 0; i <= 100; i++)
+    t[i] = (uint8_t)(i <= 92 ? i : 100);
+  // CF 92 -> 92, CF 93 -> 100: step 8
+  LearnScore s;
+  scoreLearnTable(t, s);
+  TEST_ASSERT_EQUAL_UINT8(LL_STEP_MAX, s.maxStep);
+  TEST_ASSERT_TRUE(s.smooth);
 }
+
+void test_score_reach_below_full_lock_is_not_smooth(void)
+{
+  uint8_t t[101];
+  for (int i = 0; i <= 100; i++)
+    t[i] = (uint8_t)(i * (LL_REACH_MIN - 1) / 100);
+  LearnScore s;
+  scoreLearnTable(t, s);
+  TEST_ASSERT_EQUAL_UINT8(LL_REACH_MIN - 1, s.reach);
+  TEST_ASSERT_FALSE(s.smooth);
+
+  t[100] = LL_REACH_MIN; // reach exactly the minimum
+  scoreLearnTable(t, s);
+  TEST_ASSERT_TRUE(s.smooth);
+}
+
+void test_score_late_engage_is_not_smooth(void)
+{
+  uint8_t t[101];
+  for (int i = 0; i <= 100; i++)
+    t[i] = (uint8_t)(i <= LL_ENGAGE_MAX_CF ? 0 : 100);
+  // engage first at LL_ENGAGE_MAX_CF + 1 with 100 % straight away
+  LearnScore s;
+  scoreLearnTable(t, s);
+  TEST_ASSERT_EQUAL_UINT8(LL_ENGAGE_MAX_CF + 1, s.engageCF);
+  TEST_ASSERT_FALSE(s.smooth);
+}
+
+// ---- longLearnStopIfMoving (Edge: learnMaxSpeed, no chassis-CAN condition) --
+
+void test_stop_if_moving_stops_above_5_kmh(void)
+{
+  longLearnActive = true;
+  hasCANChassis = true;
+  receivedVehicleSpeed = 6;
+  longLearnStopIfMoving();
+  TEST_ASSERT_TRUE(longLearnMoved);
+  TEST_ASSERT_TRUE(longLearnCancel);
+  TEST_ASSERT_TRUE(haldexLearnCancel);
+}
+
+void test_stop_if_moving_keeps_running_at_5_kmh(void)
+{
+  longLearnActive = true;
+  hasCANChassis = true;
+  receivedVehicleSpeed = 5;
+  longLearnStopIfMoving();
+  TEST_ASSERT_FALSE(longLearnMoved);
+  TEST_ASSERT_FALSE(longLearnCancel);
+  TEST_ASSERT_FALSE(haldexLearnCancel);
+}
+
+void test_stop_if_moving_stale_speed_without_chassis_can_still_stops(void)
+{
+  // Edge layer: a speed left over from a bus that went quiet still stops the run.
+  longLearnActive = true;
+  hasCANChassis = false;
+  receivedVehicleSpeed = 40;
+  longLearnStopIfMoving();
+  TEST_ASSERT_TRUE(longLearnMoved);
+  TEST_ASSERT_TRUE(longLearnCancel);
+}
+
+void test_stop_if_moving_does_nothing_when_not_running(void)
+{
+  longLearnActive = false;
+  receivedVehicleSpeed = 100;
+  longLearnStopIfMoving();
+  TEST_ASSERT_FALSE(longLearnMoved);
+  TEST_ASSERT_FALSE(longLearnCancel);
+}
+
+// ---- startLongLearn refusals -------------------------------------------------
+
+void test_start_long_learn_refused_when_moving_with_chassis_can(void)
+{
+  const char *why = nullptr;
+  hasCANChassis = true;
+  receivedVehicleSpeed = 1; // upstream: any speed with chassis CAN
+  TEST_ASSERT_FALSE(startLongLearn(false, &why));
+  TEST_ASSERT_NOT_NULL(why);
+  TEST_ASSERT_FALSE(longLearnActive);
+}
+
+void test_start_long_learn_refused_on_stale_speed_without_chassis_can(void)
+{
+  // Edge interlock: above learnMaxSpeed refused even with the chassis bus quiet.
+  const char *why = nullptr;
+  hasCANChassis = false;
+  receivedVehicleSpeed = learnMaxSpeed + 1;
+  TEST_ASSERT_FALSE(startLongLearn(false, &why));
+  TEST_ASSERT_NOT_NULL(why);
+  TEST_ASSERT_FALSE(longLearnActive);
+}
+
+void test_start_long_learn_refused_while_a_learn_runs(void)
+{
+  const char *why = nullptr;
+  haldexLearnActive = true;
+  TEST_ASSERT_FALSE(startLongLearn(false, &why));
+  TEST_ASSERT_NOT_NULL(why);
+}
+
+void test_start_long_learn_refused_without_frame_edit_blocks(void)
+{
+  const char *why = nullptr;
+  haldexGeneration = 41; // Gen4.1 has no frame-edit blocks
+  TEST_ASSERT_FALSE(startLongLearn(false, &why));
+  TEST_ASSERT_NOT_NULL(why);
+}
+
+void test_start_long_learn_starts_when_parked(void)
+{
+  const char *why = nullptr;
+  hasCANChassis = true;
+  receivedVehicleSpeed = 0;
+  TEST_ASSERT_TRUE(startLongLearn(false, &why));
+  TEST_ASSERT_TRUE(longLearnActive);
+  TEST_ASSERT_EQUAL_UINT8(LL_SWEEP, longLearnPhase);
+  TEST_ASSERT_FALSE(longLearnMoved);
+  longLearnActive = false;
+}
+
+// ---- bpkEffectiveCeilingNm ---------------------------------------------------
 
 void test_bpk_ceiling_unchanged_when_danger_off(void)
 {
-  TEST_ASSERT_EQUAL_UINT16(220, bpk_effective_ceiling_nm(220, false, 320));
+  TEST_ASSERT_EQUAL_UINT16(220, bpkEffectiveCeilingNm(220, false, 320));
 }
 
 void test_bpk_ceiling_raised_by_danger_zone_only_if_higher(void)
 {
-  TEST_ASSERT_EQUAL_UINT16(320, bpk_effective_ceiling_nm(220, true, 320));
-  TEST_ASSERT_EQUAL_UINT16_MESSAGE(400, bpk_effective_ceiling_nm(400, true, 320), "user value already higher");
+  TEST_ASSERT_EQUAL_UINT16(320, bpkEffectiveCeilingNm(220, true, 320));
+  TEST_ASSERT_EQUAL_UINT16_MESSAGE(400, bpkEffectiveCeilingNm(400, true, 320), "user value already higher");
 }
 
 void test_bpk_ceiling_never_exceeds_signal_max(void)
 {
-  TEST_ASSERT_EQUAL_UINT16(509, bpk_effective_ceiling_nm(600, false, 320));
-  TEST_ASSERT_EQUAL_UINT16(509, bpk_effective_ceiling_nm(220, true, 700));
+  TEST_ASSERT_EQUAL_UINT16(509, bpkEffectiveCeilingNm(600, false, 320));
+  TEST_ASSERT_EQUAL_UINT16(509, bpkEffectiveCeilingNm(220, true, 700));
 }
 
 int main(int, char **)
 {
   UNITY_BEGIN();
-  RUN_TEST(test_points_equal_reads_have_no_deviation);
-  RUN_TEST(test_points_report_worst_point_and_direction);
-  RUN_TEST(test_curves_worst_deviation_and_mean);
-  RUN_TEST(test_judge_within_tolerance_is_removed);
-  RUN_TEST(test_judge_lower_or_not_smooth_is_needed);
-  RUN_TEST(test_judge_higher_without_it_is_harmful);
-  RUN_TEST(test_judge_wide_noise_tolerance_widens_the_removed_band);
+  RUN_TEST(test_score_linear_table_is_smooth_full_score);
+  RUN_TEST(test_score_never_engaged_scores_zero);
+  RUN_TEST(test_score_first_engage_jump_is_allowed);
+  RUN_TEST(test_score_big_step_after_engage_is_not_smooth);
+  RUN_TEST(test_score_step_at_limit_is_smooth);
+  RUN_TEST(test_score_reach_below_full_lock_is_not_smooth);
+  RUN_TEST(test_score_late_engage_is_not_smooth);
+  RUN_TEST(test_stop_if_moving_stops_above_5_kmh);
+  RUN_TEST(test_stop_if_moving_keeps_running_at_5_kmh);
+  RUN_TEST(test_stop_if_moving_stale_speed_without_chassis_can_still_stops);
+  RUN_TEST(test_stop_if_moving_does_nothing_when_not_running);
+  RUN_TEST(test_start_long_learn_refused_when_moving_with_chassis_can);
+  RUN_TEST(test_start_long_learn_refused_on_stale_speed_without_chassis_can);
+  RUN_TEST(test_start_long_learn_refused_while_a_learn_runs);
+  RUN_TEST(test_start_long_learn_refused_without_frame_edit_blocks);
+  RUN_TEST(test_start_long_learn_starts_when_parked);
   RUN_TEST(test_bpk_ceiling_unchanged_when_danger_off);
   RUN_TEST(test_bpk_ceiling_raised_by_danger_zone_only_if_higher);
   RUN_TEST(test_bpk_ceiling_never_exceeds_signal_max);

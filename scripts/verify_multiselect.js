@@ -62,6 +62,7 @@ const documentStub = {
 
 const ctx = {
   document: documentStub,
+  navigator: {}, // app.js checks for a service worker at load (navigator.serviceWorker)
   window: {}, console,
   setTimeout: (fn) => { timeouts.push(fn); return timeouts.length; },
   clearTimeout: () => {},

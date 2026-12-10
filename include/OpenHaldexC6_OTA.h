@@ -25,5 +25,5 @@ bool otaWebClientActive();
 // to the built-in recovery page, never to a crash or a dead web server.
 bool fsMountSafe();      // mount only if the superblock looks like a LittleFS image that fits the partition
 bool fsMounted();
-bool fsUiAvailable();    // mounted and index.html + app.js present
+bool fsUiAvailable();    // mounted, index.html and the UI script (ui.js, or a real app.js) present
 void fsInvalidate();     // erase the superblock pair so a half-written image can never be mounted
