@@ -73,7 +73,9 @@ void test_ramp_ms_reports_back_as_rate(void)
 {
   TEST_ASSERT_EQUAL_UINT16(500, lockPctRateFromRampMs(0));     // instant reads as the ceiling
   TEST_ASSERT_EQUAL_UINT16(100, lockPctRateFromRampMs(1000));
-  TEST_ASSERT_EQUAL_UINT16(500, lockPctRateFromRampMs(200));
+  TEST_ASSERT_EQUAL_UINT16(499, lockPctRateFromRampMs(200));   // finite ramps stay under the instant value
+  TEST_ASSERT_EQUAL_UINT16(499, lockPctRateFromRampMs(1));
+  TEST_ASSERT_EQUAL_UINT16(200, lockRampMsFromPctRate(lockPctRateFromRampMs(199)));
   TEST_ASSERT_EQUAL_UINT16(5, lockPctRateFromRampMs(60000));   // clamps, never 0 %/s
 }
 

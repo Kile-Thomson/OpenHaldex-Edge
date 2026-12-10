@@ -1798,7 +1798,7 @@ uint16_t lockPctRateFromRampMs(uint16_t rampMs)
   if (rampMs == 0) return 500;
   uint32_t r = (100000UL + rampMs / 2) / rampMs;
   if (r < 5) r = 5;
-  if (r > 500) r = 500;
+  if (r > 499) r = 499; // 500 is reserved for the instant (0 ms) release
   return (uint16_t)r;
 }
 
