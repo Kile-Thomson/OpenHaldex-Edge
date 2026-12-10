@@ -1,7 +1,24 @@
 {
   "product": "OpenHaldex-Edge",
-  "latest": "9.01.0-beta3",
+  "latest": "11.01.0-beta1",
   "releases": [
+    {
+      "version": "11.01.0-beta1",
+      "channel": "beta",
+      "date": "2026-12-10",
+      "ota": true,
+      "notes": "Merges Forbes's V11.00.18: Volvo, SAAB, Ford Kuga and Land Rover generations, the V11 lock path, fault codes, drive mode force and Expert PT cells. OTA from beta3. Run Learn again after updating.",
+      "firmware": {
+        "path": "V11.01.0-beta1/firmware.bin",
+        "size": 1597712,
+        "sha256": "92ba72e4c7078dd06bb19046aedaff2119ff4d3828e0b3a741c215ffad2cbf6d"
+      },
+      "filesystem": {
+        "path": "V11.01.0-beta1/littlefs.bin",
+        "size": 458752,
+        "sha256": "22e118358aa704f9b8af9e0fa4a0d71dbacaf5eb20fe37ade3ccbbf3db296496"
+      }
+    },
     {
       "version": "9.01.0-beta3",
       "channel": "beta",
