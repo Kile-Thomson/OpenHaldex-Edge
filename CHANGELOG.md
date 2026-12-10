@@ -11,7 +11,7 @@ repeated version by version.
 
 ---
 
-## v11.01.0-beta1 - unreleased
+## v11.01.0-beta1 - 2026-12-10
 
 > Merges Forbes's V11.00.18: Volvo, SAAB, Ford Kuga and Land Rover generations, the V11 lock path, fault codes, drive mode force and Expert PT cells. OTA from beta3. Run Learn again after updating.
 
@@ -131,7 +131,7 @@ Forbes's `Releases/` folder (Edge publishes through tagged GitHub releases and t
 
 ### Notes
 
-- The serial lab raw frame commands (`TX`, `TX0`, `TXADD`, `OVR`, `TXMUTE`, `MON`) are as upstream has them and are not limited in release builds or while the car moves. Whether to gate them is still open.
+- The serial lab raw frame commands (`TX`, `TX0`, `TXADD`, `OVR`, `TXMUTE`, `MON`) are as upstream has them and are not limited in release builds or while the car moves.
 - `include/OpenHaldexC6_ver.h` has the V11.01.0 block.
 
 ---
